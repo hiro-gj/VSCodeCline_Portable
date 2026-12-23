@@ -2,7 +2,7 @@
 
 **VSCode / Cline ポータブル環境構築ツール**
 
-VSCode ZIP 版、日本語パック、Cline、ポータブル Git（MinGit）、Playwright MCP を同じフォルダ配下で導入・起動・管理し、ローカル PC の Microsoft Edge と連携する Windows 用ランチャーです。
+VSCode ZIP 版、日本語パック、Cline、ポータブル Git（MinGit）、ポータブル Python（Embeddable Package）、Playwright MCP を同じフォルダ配下で導入・起動・管理し、ローカル PC の Microsoft Edge と連携する Windows 用ランチャーです。
 
 ## 動作条件
 
@@ -25,8 +25,8 @@ Node.js の処理には VSCode 内蔵のランタイムを使用します。
 3. 不足する構成要素の導入と動作確認が完了すると、日本語で VSCode が起動します。
 4. Cline の API プロバイダーや認証情報を設定します。
 
-初回導入では VSCode、日本語パック、Cline、ポータブル Git（MinGit）、Playwright MCP をダウンロードします（専用 Chromium はダウンロードせず、ローカル PC の Microsoft Edge を利用します）。
-既存のポータブル環境でも Git が未導入の場合は、次回のランチャー起動時に自動でインストールします。
+初回導入では VSCode、日本語パック、Cline、ポータブル Git（MinGit）、ポータブル Python（Embeddable Package）、Playwright MCP をダウンロードします（専用 Chromium はダウンロードせず、ローカル PC の Microsoft Edge を利用します）。
+既存のポータブル環境でも Git や Python が未導入の場合は、次回のランチャー起動時に自動でインストールします。
 導入済みの場合も、起動のたびに構成を確認し、ローカル Microsoft Edge のヘッドレス起動と MCP の接続・ツール一覧取得を検証します。
 
 Cline の保存先を適用するため、通常は `Code.exe` を直接実行せず、このランチャー経由で起動してください。
@@ -93,9 +93,15 @@ VSCode の配置先は、常に **`src` の隣にある `VSCode` フォルダ**�
       ├─ git/                                 ポータブル Git 管理領域
       │  ├─ system.gitconfig                  ホスト Program Files への include を遮断した Git 設定
       │  └─ gcm-dpapi/                        GCM DPAPI 暗号化クレデンシャル保存先 (NTFS ACL 保護)
+      ├─ python/                              ポータブル Python 管理・分離領域
+      │  ├─ pip.ini                           ホスト pip 設定遮断用ポータブル設定
+      │  ├─ pip-cache/                        PIP_CACHE_DIR 固定先
+      │  ├─ userbase/                         PYTHONUSERBASE 固定先（--user 導入・ホスト連携隔離先）
+      │  └─ site-packages-backup-*/           マイナー系列更新時の旧 ABI パッケージ退避先（該当時のみ）
       └─ tools/
          ├─ git/                              ポータブル Git (MinGit、実行ファイルは cmd/git.exe)
-         └─ bin/                              ポータブル SSH シム群 (ssh, ssh-keygen, scp 等)
+         ├─ python/                           ポータブル Python (Embeddable Package、._pth / sitecustomize.py 構成済み)
+         └─ bin/                              ポータブルシム群 (ssh / scp 等、python3.cmd / pip.cmd / pip3.cmd)
 ```
 
 `VSCode` フォルダとその配下は、`Start-VSCodeCline_Portable.cmd` の導入処理や、起動後の VSCode / Cline / MCP の利用に応じて自動的に作成されます。事前に手動で作成する必要はありません。
@@ -149,6 +155,16 @@ Git for Windows の公式リリースから軽量版の MinGit ZIP を取得し�
    - **初回接続直後の一時保留**: 別 PC への接続直後、Defender / クラウド評価の保留により一時的に `0xC0E90002` が発生した場合は、**OS を再起動**することでポータブル Git が実行可能になる場合があります。
    - **組織ポリシーによる恒久制限**: リムーバブルメディア実行が恒久的に禁止されている環境では、ホスト PC に公式 [Git for Windows](https://git-scm.com/download/win) を導入することで、次回起動時から自動連携されます。
 
+## ポータブル Python (Embeddable Package)
+
+Python 公式配布インデックス（`https://www.python.org/ftp/python/index-windows.json`）から対象アーキテクチャの安定版 Embeddable ZIP を取得し、公開された SHA-256 を検証したうえで `VSCode\data\tools\python` へ自動インストールします。
+
+- `pythonXY._pth` を削除せず維持することでホスト OS レジストリの `PythonPath` 参照を遮断しつつ、`Lib` / `Lib\site-packages` / `import site` を有効化し、`Lib\sitecustomize.py` で標準 CPython 相当の `sys.path[0]` 復元を行います（`PYTHONSAFEPATH` / `PORTABLE_PYTHON_SAFE_PATH=1` 指定時はセーフパス動作を尊重）。
+- ホスト環境の `PYTHON*` / `PIP_*` / `VIRTUAL_ENV` / `CONDA_*` を子プロセス・統合ターミナルから遮断し、`PYTHONUSERBASE` / `PIP_CACHE_DIR` / `PIP_CONFIG_FILE` を `VSCode\data\python` 配下へ完全分離します。
+- `data\tools\bin` の相対パスシム（`python3.cmd` / `pip.cmd` / `pip3.cmd`）により、ホスト側 Microsoft Store スタブ（`WindowsApps\python3.exe`）の誤起動防止とドライブ文字変更耐性を両立します。
+- 環境変数 `PORTABLE_PYTHON_SERIES`（例: `3.14`）でマイナー系列を固定できます。同一 `major.minor` の更新では `Lib\site-packages` と `Scripts` を保持し、`major.minor` が変わる更新では旧 `site-packages` を `data\python\site-packages-backup-*` へ自動退避して ABI 混在を防ぎます。
+- **Smart App Control / WDAC（`0xC0E90002`）多層レジリエンス**: ポータブル `python.exe` が実行制限された場合、Authenticode 署名検証済みのホスト正規 Python 3（`WindowsApps` スタブ除外）へ自動フォールバックし、分離環境を維持して動作します。ホスト Python も不在の場合はキャッシュ修復を試みた後、復旧ガイダンスを表示して Python 以外の機能を継続起動します（`PORTABLE_REQUIRE_PYTHON=1` 指定時は停止）。
+
 ## 管理メニュー
 
 ショートカット、または `--menu` を付けたランチャーから開きます。
@@ -161,7 +177,7 @@ Git for Windows の公式リリースから軽量版の MinGit ZIP を取得し�
 | 3 | ポータブル用フォルダ・初期設定を作成／修復 |
 | 4 | `VSCode` 配下の `data` フォルダを開く |
 | 5 | 通常版 VSCode / Cline から設定・拡張機能をコピー |
-| 6 | VSCode / Cline / Playwright MCP / Git のアップデート管理 |
+| 6 | VSCode / Cline / Playwright MCP / Git / Python のアップデート管理 |
 | 0 | 終了 |
 
 ### 通常版からの設定コピー
@@ -178,14 +194,14 @@ Git for Windows の公式リリースから軽量版の MinGit ZIP を取得し�
 
 ### 更新
 
-メニューの `[6]` から、**VSCode 本体・Cline・Playwright MCP・ポータブル Git (MinGit)** の最新バージョン確認、4 要素の一括オンライン更新、個別オンライン更新、およびローカルパッケージからのオフライン適用ができます。
+メニューの `[6]` から、**VSCode 本体・Cline・Playwright MCP・ポータブル Git (MinGit)・ポータブル Python (Embeddable Package)** の最新バージョン確認（`[1]`）、5 要素の一括オンライン更新（`[2]`）、個別オンライン更新（`[3]`〜`[7]`）、およびローカルパッケージからのオフライン適用（`[8]`）ができます。
 他の導入済み拡張機能（日本語パック等）の更新も選択できます。
 
-- 更新前は、対象のポータブル版 VSCode と関連プロセス（MCP / Edge / Git）を終了してください。
+- 更新前は、対象のポータブル版 VSCode と関連プロセス（MCP / Edge / Git / Python）を終了してください。
 - 本体・MCP の更新では `data`・Cline 設定を保持し、ファイル入れ替えや動作確認に失敗した場合は更新前の状態への復元を試みます。
 - 更新が完了すると、旧世代の `VSCode-<platform>-<version>.zip`（現世代以外）およびアップデート用一時領域 `data\tmp\update` を自動削除します（キャンセル・失敗・ロールバック未完了時は削除しません）。
 - Playwright MCP の新規導入およびオンライン更新では、npm レジストリから最新の安定版 `@playwright/mcp` を取得し、ローカル PC の Microsoft Edge との接続・ツール一覧取得を自動検証します。
-- ローカル更新では、VSCode ZIP、MinGit ZIP、拡張機能の VSIX、または `@playwright/mcp` の TGZ を指定します。`VSCode` 直下のパッケージ（`.zip` / `.vsix` / `.tgz`）は候補として表示されます。
+- ローカル更新では、VSCode ZIP、MinGit ZIP、Python Embeddable ZIP（`-embed-` / `-embeddable-` 両対応）、拡張機能の VSIX、または `@playwright/mcp` の TGZ を指定します。`VSCode` 直下のパッケージ（`.zip` / `.vsix` / `.tgz`）は候補として表示されます。
 - ローカルパッケージの適用自体はオンライン照会を行いません。また、メニュー表示前に不足する構成要素があればダウンロードが必要です。
 
 ランチャーの通常起動時の導入処理は、不足する構成要素を追加するもので、導入済みの要素を毎回最新版へ自動更新する処理ではありません。最新版への引き上げはメニューの `[6]` から実行してください。

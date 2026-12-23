@@ -222,9 +222,37 @@ function Update-PortableVSCodeTerminalSettings {
     else {
         Set-PortableProperty $termEnv 'GIT_SSH'          $null
     }
-    Set-PortableProperty $termEnv 'OneDrive'             $null
-    Set-PortableProperty $termEnv 'OneDriveConsumer'     $null
-    Set-PortableProperty $termEnv 'OneDriveCommercial'   $null
+    Set-PortableProperty $termEnv 'PORTABLE_ENV_INITIALIZED'      '1'
+    Set-PortableProperty $termEnv 'PYTHONUSERBASE'                $paths.PythonUserBase
+    Set-PortableProperty $termEnv 'PIP_CACHE_DIR'                 $paths.PipCacheDir
+    Set-PortableProperty $termEnv 'PIP_CONFIG_FILE'               $paths.PipConfigFile
+    Set-PortableProperty $termEnv 'PIP_DISABLE_PIP_VERSION_CHECK' '1'
+    Set-PortableProperty $termEnv 'PYTHONHOME'                    $null
+    Set-PortableProperty $termEnv 'PYTHONPATH'                    $null
+    Set-PortableProperty $termEnv 'VIRTUAL_ENV'                   $null
+    Set-PortableProperty $termEnv 'VIRTUAL_ENV_PROMPT'            $null
+    Set-PortableProperty $termEnv 'CONDA_PREFIX'                  $null
+    Set-PortableProperty $termEnv 'CONDA_DEFAULT_ENV'             $null
+    Set-PortableProperty $termEnv 'CONDA_PYTHON_EXE'              $null
+    Set-PortableProperty $termEnv 'PY_PYTHON'                     $null
+    Set-PortableProperty $termEnv 'PYLAUNCHER_DRYRUN'             $null
+    Set-PortableProperty $termEnv 'OneDrive'                      $null
+    Set-PortableProperty $termEnv 'OneDriveConsumer'              $null
+    Set-PortableProperty $termEnv 'OneDriveCommercial'            $null
+
+    $effectivePyExe = if ($null -ne $script:PortablePythonState -and $script:PortablePythonState.Mode -in @('Portable', 'Host') -and $script:PortablePythonState.PythonExe) {
+        $script:PortablePythonState.PythonExe
+    } elseif (Test-Path -LiteralPath $paths.PythonExe -PathType Leaf) {
+        $paths.PythonExe
+    } else {
+        $null
+    }
+    if ($effectivePyExe) {
+        $curInterp = if ($settingsObj.PSObject.Properties['python.defaultInterpreterPath']) { [string]$settingsObj.'python.defaultInterpreterPath' } else { '' }
+        if ([string]::IsNullOrWhiteSpace($curInterp) -or ($curInterp -imatch '[\\\/]data[\\\/]tools[\\\/]python[\\\/]python\.exe$')) {
+            Set-PortableProperty $settingsObj 'python.defaultInterpreterPath' $effectivePyExe
+        }
+    }
 
     if (-not $settingsObj.PSObject.Properties['extensions.autoUpdate']) {
         Set-PortableProperty $settingsObj 'extensions.autoUpdate' $false
@@ -252,6 +280,9 @@ function Initialize-Portable {
         $paths.XdgCacheHome
         $paths.GhConfigDir
         $paths.GitStateRoot
+        $paths.PythonStateRoot
+        $paths.PythonUserBase
+        $paths.PipCacheDir
     )) {
         [void][IO.Directory]::CreateDirectory($dir)
     }
@@ -264,6 +295,12 @@ function Initialize-Portable {
     }
     if (Get-Command Initialize-PortableSshShims -ErrorAction SilentlyContinue) {
         Initialize-PortableSshShims
+    }
+    if (Get-Command Initialize-PortablePythonConfig -ErrorAction SilentlyContinue) {
+        Initialize-PortablePythonConfig
+    }
+    if (Get-Command Initialize-PortablePythonShims -ErrorAction SilentlyContinue) {
+        Initialize-PortablePythonShims
     }
     Update-PortableVSCodeTerminalSettings
     Repair-ClineMcpExfat

@@ -118,31 +118,88 @@ function Get-LatestPortableGitRelease {
     }
 }
 
+function Get-LatestPortablePythonRelease {
+    Initialize-NetworkConfig
+    $ProgressPreference = 'SilentlyContinue'
+    $uri = 'https://www.python.org/ftp/python/index-windows.json'
+    $idx = Invoke-RestMethod -Uri $uri -Method Get -Headers @{ 'User-Agent' = 'VSCode-Portable-Launcher/1.0' } -TimeoutSec 30
+    if (-not $idx -or -not $idx.versions) {
+        throw "Python 公式リリースインデックスの取得結果が不正です ($uri)"
+    }
+    $arch = (Get-PortableCodeArchitecture $code).Arch
+    $tagArch = switch ($arch) {
+        'x64'   { '64' }
+        'arm64' { 'arm64' }
+        'x86'   { '32' }
+        default { throw "未対応の Python アーキテクチャ: $arch" }
+    }
+    $seriesFilter = ''
+    if (-not [string]::IsNullOrWhiteSpace($env:PORTABLE_PYTHON_SERIES)) {
+        $trimmedSeries = $env:PORTABLE_PYTHON_SERIES.Trim()
+        if ($trimmedSeries -notmatch '^\d+\.\d+$') {
+            throw "PORTABLE_PYTHON_SERIES の形式が不正です (例: 3.14): $trimmedSeries"
+        }
+        $seriesFilter = $trimmedSeries
+    }
+
+    $best = $null
+    foreach ($entry in @($idx.versions)) {
+        if ($entry.company -cne 'PythonEmbed') { continue }
+        if ([string]$entry.id -notmatch ('^pythonembed-\d+\.\d+-' + $tagArch + '$')) { continue }
+        $ver = [string]$entry.'sort-version'
+        if ($ver -notmatch '^\d+\.\d+\.\d+$') { continue }
+        if ($seriesFilter -and -not $ver.StartsWith($seriesFilter + '.', [StringComparison]::Ordinal)) { continue }
+        $dlUrl = [string]$entry.url
+        if ($dlUrl -notmatch '^https://www\.python\.org/ftp/python/\d+\.\d+\.\d+/(python-\d+\.\d+\.\d+-embed(?:dable)?-(?:amd64|arm64|win32)\.zip)$') { continue }
+        $assetName = $Matches[1]
+        $sha = if ($entry.hash -and $entry.hash.sha256) { [string]$entry.hash.sha256 } else { '' }
+        if ($sha -notmatch '^[a-fA-F0-9]{64}$') { continue }
+        if (-not $best -or (Compare-VersionString $best.Version $ver) -lt 0) {
+            $best = [pscustomobject]@{
+                Version           = $ver
+                ComparableVersion = $ver
+                AssetName         = $assetName
+                Url               = $dlUrl
+                Sha256            = $sha.ToLowerInvariant()
+            }
+        }
+    }
+    if (-not $best) {
+        throw 'SHA-256 付きの公式 Python Embeddable Package が見つかりません。'
+    }
+    return $best
+}
+
 function Show-UpdateStatus {
     $vsCur    = Get-VSCodeMetadata $root
     $clineCur = Get-InstalledExtensionVersion $clineExtensionId
     $mcpCur   = Get-InstalledPlaywrightMcpVersion
     $gitCur   = Get-InstalledPortableGitInfo
-    Write-Host 'オンラインで最新バージョンを確認しています (VSCode / Cline / Playwright MCP / Git)...'
+    $pyCur    = Get-InstalledPortablePythonInfo
+    Write-Host 'オンラインで最新バージョンを確認しています (VSCode / Cline / Playwright MCP / Git / Python)...'
 
     $checkAct = 'オンラインで最新バージョンを確認しています'
     $vsRel = $null;       $vsErr = $null
     $clineLatest = $null; $clineErr = $null
     $mcpRel = $null;      $mcpErr = $null
     $gitRel = $null;      $gitErr = $null
+    $pyRel = $null;       $pyErr = $null
     try {
-        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[1/4] VSCode 本体を確認中...' -PercentComplete 0
+        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[1/5] VSCode 本体を確認中...' -PercentComplete 0
         try { $vsRel = Get-LatestVSCodeRelease $vsCur } catch { $vsErr = $_.Exception.Message }
 
-        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[2/4] Cline 拡張を確認中...' -PercentComplete 25
+        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[2/5] Cline 拡張を確認中...' -PercentComplete 20
         try { $clineLatest = Get-LatestMarketplaceVersion $clineExtensionId } catch { $clineErr = $_.Exception.Message }
 
-        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[3/4] Playwright MCP を確認中...' -PercentComplete 50
+        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[3/5] Playwright MCP を確認中...' -PercentComplete 40
         try { $mcpRel = Get-LatestPlaywrightMcpRelease } catch { $mcpErr = $_.Exception.Message }
 
-        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[4/4] ポータブル Git を確認中...' -PercentComplete 75
+        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[4/5] ポータブル Git を確認中...' -PercentComplete 60
         try { $gitRel = Get-LatestPortableGitRelease } catch { $gitErr = $_.Exception.Message }
-        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[4/4] 確認完了' -PercentComplete 100
+
+        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[5/5] ポータブル Python を確認中...' -PercentComplete 80
+        try { $pyRel = Get-LatestPortablePythonRelease } catch { $pyErr = $_.Exception.Message }
+        Write-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct -Status '[5/5] 確認完了' -PercentComplete 100
     }
     finally {
         Complete-PortableProgress -Id $script:PortableProgressCheckId -Activity $checkAct
@@ -196,20 +253,36 @@ function Show-UpdateStatus {
         Write-Host "  ポータブル Git : 現在 $gitCurLabel (GitHub 照会失敗$detail)" -ForegroundColor Yellow
     }
 
-    if (-not $vsRel -and -not $clineLatest -and -not $mcpRel -and -not $gitRel) {
-        throw 'オンライン更新サーバーへ接続できませんでした。ネットワーク・プロキシ設定を確認するか、[7] ローカルファイル更新をご利用ください。'
+    $pyCurLabel = if ($pyCur) { $pyCur.Version } else { '未インストール' }
+    $pyHasUpdate = $false
+    if ($pyRel) {
+        $samePyHash = ($pyCur -and $pyCur.Sha256 -and $pyRel.Sha256 -and ($pyCur.Sha256 -ieq $pyRel.Sha256))
+        $pyHasUpdate = (-not $pyCur) -or (-not $samePyHash -and ((Compare-VersionString $pyCur.ComparableVersion $pyRel.ComparableVersion) -lt 0))
+        $pyTag = if (-not $pyCur) { '[未導入・インストール可]' } elseif ($pyHasUpdate) { '[アップデートあり]' } else { '[最新です]' }
+        Write-Host "  ポータブル Python: 現在 $pyCurLabel -> 最新 $($pyRel.Version) $pyTag" -ForegroundColor $(if ($pyHasUpdate) { 'Yellow' } else { 'Green' })
+    }
+    else {
+        $detail = if ($pyErr) { ": $pyErr" } else { '' }
+        Write-Host "  ポータブル Python: 現在 $pyCurLabel (python.org 照会失敗$detail)" -ForegroundColor Yellow
+    }
+
+    if (-not $vsRel -and -not $clineLatest -and -not $mcpRel -and -not $gitRel -and -not $pyRel) {
+        throw 'オンライン更新サーバーへ接続できませんでした。ネットワーク・プロキシ設定を確認するか、[8] ローカルファイル更新をご利用ください。'
     }
     return [pscustomobject]@{
-        VSCodeRelease  = $vsRel
-        VSCodeNeedsUpd = [bool]($vsRel -and $vsHasUpdate)
-        ClineLatest    = $clineLatest
-        ClineInstalled = $clineCur
-        ClineNeedsUpd  = [bool]($clineLatest -and $clineHasUpdate)
-        McpRelease     = $mcpRel
-        McpInstalled   = $mcpCur
-        McpNeedsUpd    = [bool]($mcpRel -and $mcpHasUpdate)
-        GitRelease     = $gitRel
-        GitInstalled   = $gitCur
-        GitNeedsUpd    = [bool]($gitRel -and $gitHasUpdate)
+        VSCodeRelease   = $vsRel
+        VSCodeNeedsUpd  = [bool]($vsRel -and $vsHasUpdate)
+        ClineLatest     = $clineLatest
+        ClineInstalled  = $clineCur
+        ClineNeedsUpd   = [bool]($clineLatest -and $clineHasUpdate)
+        McpRelease      = $mcpRel
+        McpInstalled    = $mcpCur
+        McpNeedsUpd     = [bool]($mcpRel -and $mcpHasUpdate)
+        GitRelease      = $gitRel
+        GitInstalled    = $gitCur
+        GitNeedsUpd     = [bool]($gitRel -and $gitHasUpdate)
+        PythonRelease   = $pyRel
+        PythonInstalled = $pyCur
+        PythonNeedsUpd  = [bool]($pyRel -and $pyHasUpdate)
     }
 }

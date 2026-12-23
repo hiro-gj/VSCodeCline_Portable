@@ -210,6 +210,107 @@ function Get-InstalledPortableGitInfo {
     }
 }
 
+function ConvertTo-ComparablePythonVersion([string]$RawVersion) {
+    if ([string]::IsNullOrWhiteSpace($RawVersion)) { return $null }
+    $v = $RawVersion.Trim() -replace '^(?i)Python\s+', '' -replace '^[vV]', ''
+    if ($v -match '^(\d+\.\d+\.\d+)') { return $Matches[1] }
+    return $v
+}
+
+function Get-InstalledPortablePythonInfo {
+    $pyRoot = Join-Path $data 'tools\python'
+    $pyExe  = Join-Path $pyRoot 'python.exe'
+    if (-not (Test-Path -LiteralPath $pyExe -PathType Leaf)) { return $null }
+    $markerPath = Join-Path $pyRoot 'portable-install.json'
+    $rawVersion = $null
+    $sha256     = $null
+    $assetName  = $null
+    $majorMinor = $null
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        try {
+            $marker = [IO.File]::ReadAllText($markerPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($marker.version)    { $rawVersion = ([string]$marker.version).Trim() }
+            if ($marker.sha256)     { $sha256     = ([string]$marker.sha256).Trim() }
+            if ($marker.asset)      { $assetName  = ([string]$marker.asset).Trim() }
+            if ($marker.majorMinor) { $majorMinor = ([string]$marker.majorMinor).Trim() }
+        }
+        catch {}
+    }
+    if (-not $rawVersion) {
+        $bdPath = Join-Path $pyRoot 'build-details.json'
+        if (Test-Path -LiteralPath $bdPath -PathType Leaf) {
+            try {
+                $bd = [IO.File]::ReadAllText($bdPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                $vi = $bd.language.version_info
+                if ($vi) { $rawVersion = "Python $($vi.major).$($vi.minor).$($vi.micro)" }
+            }
+            catch {}
+        }
+    }
+    if (-not $rawVersion -and (Get-Command Invoke-PythonExecutableProbe -ErrorAction SilentlyContinue)) {
+        $probe = Invoke-PythonExecutableProbe -PythonExePath $pyExe -MaxAttempts 1
+        if ($probe.Success -and $probe.Version) { $rawVersion = $probe.Version }
+    }
+    $display = if ($rawVersion) { $rawVersion -replace '^(?i)Python\s+', '' } elseif ($assetName) { $assetName } else { '導入済み' }
+    $comparable = ConvertTo-ComparablePythonVersion $display
+    return [pscustomobject]@{
+        Version           = $display
+        ComparableVersion = $comparable
+        MajorMinor        = $majorMinor
+        Sha256            = $sha256
+        Asset             = $assetName
+    }
+}
+
+function Get-RunningPortablePythonProcesses([string]$BaseRoot) {
+    $pyPrefix = ([IO.Path]::GetFullPath((Join-Path $BaseRoot 'data\tools\python'))).TrimEnd('\') + '\'
+    $found = New-Object Collections.Generic.List[object]
+    $seen  = New-Object 'Collections.Generic.HashSet[int]'
+    foreach ($p in (Get-Process -Name 'python', 'pythonw' -ErrorAction SilentlyContinue)) {
+        try {
+            $pPath = $p.Path
+            if ($pPath -and ([IO.Path]::GetFullPath($pPath)).StartsWith($pyPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($seen.Add($p.Id)) { $found.Add([pscustomobject]@{ Id = $p.Id; Path = $pPath }) }
+            }
+        }
+        catch {}
+    }
+    if ($found.Count -eq 0) {
+        try {
+            foreach ($cp in (Get-CimInstance -ClassName Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue)) {
+                if ($cp.ExecutablePath -and ([IO.Path]::GetFullPath($cp.ExecutablePath)).StartsWith($pyPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($seen.Add([int]$cp.ProcessId)) {
+                        $found.Add([pscustomobject]@{ Id = [int]$cp.ProcessId; Path = $cp.ExecutablePath })
+                    }
+                }
+            }
+        }
+        catch {}
+    }
+    return $found.ToArray()
+}
+
+function Wait-PortablePythonClosed([bool]$Required) {
+    while ($true) {
+        $running = @(Get-RunningPortablePythonProcesses $root)
+        if ($running.Count -eq 0) { return $true }
+        Write-Host "[注意] ポータブル Python が現在実行中です ($($running.Count) プロセス稼働中)" -ForegroundColor Yellow
+        if ($env:PORTABLE_NONINTERACTIVE -eq '1') {
+            if ($Required) { throw 'ポータブル Python プロセスが稼働中のため更新を中断しました。' }
+            return $true
+        }
+        if ($Required) {
+            $ans = Read-Host 'すべてのポータブル Python プロセスを終了してから Enter を押してください [N=中止]'
+            if ($ans -ieq 'n') { return $false }
+        }
+        else {
+            $ans = Read-Host '終了して再確認は Enter / 続行は C / 中止は N'
+            if ($ans -ieq 'n') { return $false }
+            if ($ans -ieq 'c') { return $true }
+        }
+    }
+}
+
 function Get-RunningPortableProcesses([string]$BaseRoot) {
     $prefix = ([IO.Path]::GetFullPath($BaseRoot)).TrimEnd('\') + '\'
     $found = New-Object Collections.Generic.List[object]

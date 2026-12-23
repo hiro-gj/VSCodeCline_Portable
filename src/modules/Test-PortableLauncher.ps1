@@ -521,6 +521,136 @@ try {
     Assert (Test-Path -LiteralPath $extTargetFile -PathType Leaf) 'External file behind junction must NEVER be deleted'
     Remove-Item -LiteralPath $updDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host '[PASS] Obsolete VSCode ZIP cleanup, data\tmp\update cleanup, rollback protection, Cline history-linked cleanup, and OWASP A01 boundaries'
+
+    # 11. Verify Portable Python (Embeddable)
+    . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $modulesRoot 'Install-PortablePython.ps1'), [Text.Encoding]::UTF8)))
+    $pyFixture314 = Join-Path $sandbox 'py-fixture-314'
+    [void][IO.Directory]::CreateDirectory($pyFixture314)
+    [IO.File]::WriteAllText((Join-Path $pyFixture314 'python.exe'), 'py-314', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $pyFixture314 'python314.zip'), 'stdlib-314', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $pyFixture314 'python314._pth'), "python314.zip`r`n.`r`n#import site`r`n", (New-Object Text.UTF8Encoding($false)))
+    $pyZip314 = Join-Path $sandbox 'python-3.14.9-embed-amd64.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($pyFixture314, $pyZip314)
+    Assert (Test-ZipContainsPythonEmbeddable $pyZip314) 'Test-ZipContainsPythonEmbeddable failed on -embed- fixture'
+    Assert (-not (Test-ZipContainsMinGit $pyZip314)) 'MinGit detector must not match Python Embeddable ZIP'
+
+    $pyFixture315 = Join-Path $sandbox 'py-fixture-315'
+    [void][IO.Directory]::CreateDirectory($pyFixture315)
+    [IO.File]::WriteAllText((Join-Path $pyFixture315 'python.exe'), 'py-315', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $pyFixture315 'python315.zip'), 'stdlib-315', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $pyFixture315 'python315._pth'), "python315.zip`r`n.`r`n#import site`r`n", (New-Object Text.UTF8Encoding($false)))
+    $pyZip315 = Join-Path $sandbox 'python-3.15.3-embeddable-amd64.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($pyFixture315, $pyZip315)
+    Assert (Test-ZipContainsPythonEmbeddable $pyZip315) 'Test-ZipContainsPythonEmbeddable failed on -embeddable- fixture'
+
+    $badPyRel = [pscustomobject]@{
+        Version           = '3.15.3'
+        ComparableVersion = '3.15.3'
+        AssetName         = 'python-3.15.3-embeddable-amd64.zip'
+        Url               = 'https://www.python.org/ftp/python/3.15.3/python-3.15.3-embeddable-amd64.zip'
+        Sha256            = ('0' * 64)
+    }
+    $pyZipForDlMock = $pyZip315
+    function Save-UrlToFile($Url, $DestinationPath) {
+        [void][IO.Directory]::CreateDirectory((Split-Path -LiteralPath $DestinationPath))
+        [IO.File]::Copy($pyZipForDlMock, $DestinationPath, $true)
+    }
+    $badHashRejected = $false
+    try { Install-PortablePython -TargetRelease $badPyRel -Force } catch { $badHashRejected = $_.Exception.Message -like '*SHA-256*' }
+    Assert $badHashRejected 'Invalid Python Embeddable SHA-256 was not rejected'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $data 'tools\python\python.exe'))) 'Invalid Python archive must not be installed'
+
+    $script:PortablePythonProbeHandler = {
+        param([string]$ExePath, [int]$Attempts)
+        if ($ExePath -like '*\python.exe') {
+            $ver = if ([IO.File]::Exists($ExePath) -and [IO.File]::ReadAllText($ExePath) -eq 'py-314') { 'Python 3.14.9' } else { 'Python 3.15.3' }
+            return [pscustomobject]@{ Success = $true; Version = $ver; ExitCode = 0; Win32ErrorCode = 0; IsPolicyBlocked = $false; DiagnosticMessage = '' }
+        }
+        return [pscustomobject]@{ Success = $false; Version = ''; ExitCode = 1; Win32ErrorCode = 0; IsPolicyBlocked = $false; DiagnosticMessage = 'not found' }
+    }
+    try {
+        Install-PortablePython -LocalZipPath $pyZip314 -Force
+        $installedPth = [IO.File]::ReadAllText((Join-Path $data 'tools\python\python314._pth'), [Text.Encoding]::UTF8)
+        Assert ($installedPth.Contains('import site') -and $installedPth.Contains('Lib\site-packages')) 'python314._pth was not properly configured'
+        Assert (Test-Path -LiteralPath (Join-Path $data 'tools\python\Lib\sitecustomize.py') -PathType Leaf) 'sitecustomize.py missing'
+        Assert (Test-Path -LiteralPath (Join-Path $data 'tools\bin\python3.cmd') -PathType Leaf) 'python3.cmd shim missing'
+        Assert (Test-Path -LiteralPath (Join-Path $data 'tools\bin\pip.cmd') -PathType Leaf) 'pip.cmd shim missing'
+        Assert (Test-Path -LiteralPath (Join-Path $data 'tools\bin\pip3.cmd') -PathType Leaf) 'pip3.cmd shim missing'
+        $markerPkgDir = Join-Path $data 'tools\python\Lib\site-packages\sample_pkg'
+        [void][IO.Directory]::CreateDirectory($markerPkgDir)
+        [IO.File]::WriteAllText((Join-Path $markerPkgDir '__init__.py'), '# keep', (New-Object Text.UTF8Encoding($false)))
+        Install-PortablePython -LocalZipPath $pyZip314 -Force
+        Assert (Test-Path -LiteralPath (Join-Path $markerPkgDir '__init__.py') -PathType Leaf) 'Same major.minor update must preserve site-packages'
+        Install-PortablePython -LocalZipPath $pyZip315 -Force
+        Assert (-not (Test-Path -LiteralPath (Join-Path $markerPkgDir '__init__.py'))) 'Different major.minor update must not mix old site-packages'
+        $pyBackups = @(Get-ChildItem -LiteralPath (Join-Path $data 'python') -Directory -Filter 'site-packages-backup-py314-*' -ErrorAction SilentlyContinue)
+        Assert ($pyBackups.Count -ge 1) 'Old major.minor site-packages must be backed up under data\python'
+
+        $pyChild = New-Object Diagnostics.ProcessStartInfo
+        $pyChild.EnvironmentVariables['PYTHONPATH'] = 'C:\HostPollutedPath'
+        $pyChild.EnvironmentVariables['PYTHONHOME'] = 'C:\HostPythonHome'
+        Set-PortableChildEnvironment -Info $pyChild -IncludeGitPath
+        Assert (-not $pyChild.EnvironmentVariables.ContainsKey('PYTHONPATH')) 'Host PYTHONPATH was not stripped'
+        Assert (-not $pyChild.EnvironmentVariables.ContainsKey('PYTHONHOME')) 'Host PYTHONHOME was not stripped'
+        Assert ($pyChild.EnvironmentVariables['PYTHONUSERBASE'] -eq (Join-Path $data 'python\userbase')) 'PYTHONUSERBASE not isolated'
+        Assert ($pyChild.EnvironmentVariables['PIP_CACHE_DIR'] -eq (Join-Path $data 'python\pip-cache')) 'PIP_CACHE_DIR not isolated'
+        Assert ($pyChild.EnvironmentVariables['PATH'].StartsWith((Join-Path $data 'tools\git\cmd') + ';' + (Join-Path $data 'tools\bin') + ';')) 'Git/ToolsBin PATH prefix regressed'
+        Assert ($pyChild.EnvironmentVariables['PATH'].Contains((Join-Path $data 'tools\python') + ';')) 'Portable Python dir missing from child PATH'
+
+        $vsSettingsPath = Join-Path $data 'user-data\User\settings.json'
+        $vsObj = [IO.File]::ReadAllText($vsSettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        Set-PortableProperty $vsObj 'python.defaultInterpreterPath' 'Z:\OldDrive\VSCode\data\tools\python\python.exe'
+        Write-PortableJson $vsSettingsPath $vsObj
+        Update-PortableVSCodeTerminalSettings
+        $vsObj2 = [IO.File]::ReadAllText($vsSettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert ($vsObj2.'python.defaultInterpreterPath' -eq (Join-Path $data 'tools\python\python.exe')) 'Relocated portable python.defaultInterpreterPath was not repaired'
+        Set-PortableProperty $vsObj2 'python.defaultInterpreterPath' 'C:\CustomProject\.venv\Scripts\python.exe'
+        Write-PortableJson $vsSettingsPath $vsObj2
+        Update-PortableVSCodeTerminalSettings
+        $vsObj3 = [IO.File]::ReadAllText($vsSettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert ($vsObj3.'python.defaultInterpreterPath' -eq 'C:\CustomProject\.venv\Scripts\python.exe') 'User custom venv interpreter path must be preserved'
+
+        $mockPyBase    = Join-Path $testTmpBase ('mock-host-py-' + [guid]::NewGuid().ToString('N'))
+        $mockWaDir     = Join-Path $mockPyBase 'Microsoft\WindowsApps'
+        $mockHostPyDir = Join-Path $mockPyBase 'HostPython315'
+        [void][IO.Directory]::CreateDirectory($mockWaDir)
+        [void][IO.Directory]::CreateDirectory($mockHostPyDir)
+        $mockWaExe   = Join-Path $mockWaDir 'python.exe'
+        $mockHostExe = Join-Path $mockHostPyDir 'python.exe'
+        [IO.File]::WriteAllText($mockWaExe, 'store-stub', (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($mockHostExe, 'host-py-fixture', (New-Object Text.UTF8Encoding($false)))
+        $savedHostPathPy = $script:HostPath
+        $script:HostPath = "$mockWaDir;$mockHostPyDir"
+        $script:PortableSignatureCheckHandler = { param([string]$Path) return $true }
+        $script:PortablePythonProbeHandler = {
+            param([string]$ExePath, [int]$Attempts)
+            if ($ExePath -ieq $mockWaExe) { throw 'WindowsApps stub must NEVER be probed!' }
+            if ($ExePath -ieq $mockHostExe) {
+                return [pscustomobject]@{ Success = $true; Version = 'Python 3.15.3'; ExitCode = 0; Win32ErrorCode = 0; IsPolicyBlocked = $false; DiagnosticMessage = '' }
+            }
+            return [pscustomobject]@{ Success = $false; Version = ''; ExitCode = -1058471934; Win32ErrorCode = 0; IsPolicyBlocked = $true; DiagnosticMessage = 'ExitCode=0xC0E90002 (-1058471934)' }
+        }
+        try {
+            Resolve-PortablePythonRuntime
+            Assert ($script:PortablePythonState.Mode -eq 'Host') "Expected Python Host mode, got: $($script:PortablePythonState.Mode)"
+            Assert ($script:PortablePythonState.PythonExe -ieq $mockHostExe) 'Host Python fallback executable mismatch'
+            $script:HostPath = $mockWaDir
+            Resolve-PortablePythonRuntime
+            Assert ($script:PortablePythonState.Mode -eq 'Unavailable') "Expected Python Unavailable mode when only WindowsApps exists, got: $($script:PortablePythonState.Mode)"
+            Initialize-PortablePythonShims
+            Assert (-not (Test-Path -LiteralPath (Join-Path $data 'tools\bin\python3.cmd'))) 'Unavailable mode must remove python3.cmd shim'
+        }
+        finally {
+            if (Test-Path -LiteralPath $mockPyBase) { Remove-Item -LiteralPath $mockPyBase -Recurse -Force -ErrorAction SilentlyContinue }
+            $script:HostPath                      = $savedHostPathPy
+            $script:PortableSignatureCheckHandler = $null
+        }
+        Write-Host '[PASS] Portable Python Embeddable: ZIP detection, SHA-256 check, ._pth/sitecustomize, shims, PATH non-regression, drive relocation, ABI backup, WindowsApps rejection, and 0xC0E90002 fallback'
+    }
+    finally {
+        $script:PortablePythonProbeHandler = $null
+        $script:PortablePythonState        = $null
+    }
 }
 finally {
     # The target is the unique sandbox created above, never an application folder.

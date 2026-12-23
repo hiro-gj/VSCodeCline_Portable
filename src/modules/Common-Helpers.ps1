@@ -23,6 +23,8 @@ $script:SavedConsoleOutputEncoding = $null
 $script:PortableProgressHandler    = $null
 $script:PortableGitState              = $null
 $script:PortableGitProbeHandler       = $null
+$script:PortablePythonState           = $null
+$script:PortablePythonProbeHandler    = $null
 $script:PortableSignatureCheckHandler = $null
 $script:PortableDeferUpdateTmpCleanup = $false
 
@@ -154,7 +156,7 @@ function Complete-AllPortableProgress {
     $script:PortableStageActive = $false
 }
 
-function Write-PortableStage([int]$Step, [string]$Message, [int]$TotalSteps = 7) {
+function Write-PortableStage([int]$Step, [string]$Message, [int]$TotalSteps = 8) {
     $script:PortableStageActive = $true
     $safeMessage = Format-PortableProgressText $Message
     Write-Host "[起動中... $Step/$TotalSteps] $safeMessage"
@@ -288,8 +290,10 @@ function Get-PortableIsolationPaths {
     $clineRoot    = if ($cline) { $cline } else { Join-Path $portableHome '.cline' }
     $appDataRoot  = Join-Path $data 'appdata'
     $gitStateRoot = Join-Path $data 'git'
-    $toolsBin     = Join-Path $data 'tools\bin'
-    $gitRoot      = Join-Path $data 'tools\git'
+    $toolsBin        = Join-Path $data 'tools\bin'
+    $gitRoot         = Join-Path $data 'tools\git'
+    $pythonStateRoot = Join-Path $data 'python'
+    $pythonRoot      = Join-Path $data 'tools\python'
     return [pscustomobject]@{
         Home                = $portableHome
         HomeAppDataRoaming  = Join-Path $portableHome 'AppData\Roaming'
@@ -321,6 +325,16 @@ function Get-PortableIsolationPaths {
         GitRoot             = $gitRoot
         GitCmdDir           = Join-Path $gitRoot 'cmd'
         GitSshExe           = Join-Path $gitRoot 'usr\bin\ssh.exe'
+        PythonStateRoot     = $pythonStateRoot
+        PythonUserBase      = Join-Path $pythonStateRoot 'userbase'
+        PipCacheDir         = Join-Path $pythonStateRoot 'pip-cache'
+        PipConfigFile       = Join-Path $pythonStateRoot 'pip.ini'
+        PythonRoot          = $pythonRoot
+        PythonExe           = Join-Path $pythonRoot 'python.exe'
+        PythonWExe          = Join-Path $pythonRoot 'pythonw.exe'
+        PythonLibDir        = Join-Path $pythonRoot 'Lib'
+        PythonSitePackages  = Join-Path $pythonRoot 'Lib\site-packages'
+        PythonScriptsDir    = Join-Path $pythonRoot 'Scripts'
         ToolsBinDir         = $toolsBin
     }
 }
@@ -727,6 +741,121 @@ function Get-LocalGitExecutablePath {
     return $null
 }
 
+function Invoke-PythonExecutableProbe(
+    [string]$PythonExePath,
+    [int]$MaxAttempts = 1,
+    [int]$RetryDelayMs = 400,
+    [int]$TimeoutMs = 10000
+) {
+    if ($null -ne $script:PortablePythonProbeHandler) {
+        return (& $script:PortablePythonProbeHandler $PythonExePath $MaxAttempts)
+    }
+    if ([string]::IsNullOrWhiteSpace($PythonExePath) -or -not (Test-Path -LiteralPath $PythonExePath -PathType Leaf)) {
+        return [pscustomobject]@{
+            Success           = $false
+            Version           = ''
+            ExitCode          = -1
+            Win32ErrorCode    = 2
+            IsPolicyBlocked   = $false
+            DiagnosticMessage = "実行ファイルが見つかりません: $PythonExePath"
+        }
+    }
+
+    $paths = Get-PortableIsolationPaths
+    Ensure-PortableProfileDirectories $paths
+    [void][IO.Directory]::CreateDirectory($paths.PythonUserBase)
+    $attempts = [Math]::Max(1, $MaxAttempts)
+    $lastResult = $null
+
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName               = $PythonExePath
+        $psi.Arguments              = '-S -c "import sys; print(''Python '' + sys.version.split()[0])"'
+        $psi.WorkingDirectory       = $paths.TmpDir
+        $psi.UseShellExecute        = $false
+        $psi.CreateNoWindow         = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError  = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding  = [Text.Encoding]::UTF8
+        foreach ($key in @($psi.EnvironmentVariables.Keys)) {
+            if ($key -like 'PYTHON*' -or $key -like 'PIP_*' -or $key -in @('VIRTUAL_ENV', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'CONDA_PYTHON_EXE')) {
+                $psi.EnvironmentVariables.Remove($key)
+            }
+        }
+        $psi.EnvironmentVariables['HOME']           = $paths.Home
+        $psi.EnvironmentVariables['USERPROFILE']    = $paths.Home
+        $psi.EnvironmentVariables['PYTHONUSERBASE'] = $paths.PythonUserBase
+        $psi.EnvironmentVariables['TEMP']           = $paths.TmpDir
+        $psi.EnvironmentVariables['TMP']            = $paths.TmpDir
+
+        $proc = $null
+        try {
+            $proc = [Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit($TimeoutMs)) {
+                try { $proc.Kill() } catch {}
+                $lastResult = [pscustomobject]@{
+                    Success           = $false
+                    Version           = ''
+                    ExitCode          = -1
+                    Win32ErrorCode    = 1460
+                    IsPolicyBlocked   = $false
+                    DiagnosticMessage = "python 動作確認がタイムアウトしました (${TimeoutMs}ms)"
+                }
+            }
+            else {
+                [void]$proc.WaitForExit()
+                $stdout = if ($outTask.Wait(2000)) { [string]$outTask.Result } else { '' }
+                $stderr = if ($errTask.Wait(2000)) { [string]$errTask.Result } else { '' }
+                $code   = [int]$proc.ExitCode
+                $verLine = ($stdout -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+                if ($code -eq 0 -and $verLine -match '^Python\s+3\.\d+\.\d+') {
+                    return [pscustomobject]@{
+                        Success           = $true
+                        Version           = ([string]$verLine).Trim()
+                        ExitCode          = 0
+                        Win32ErrorCode    = 0
+                        IsPolicyBlocked   = $false
+                        DiagnosticMessage = ''
+                    }
+                }
+                $blocked = Test-CodeIntegrityBlockedCode -ExitCode $code -Win32ErrorCode 0
+                $lastResult = [pscustomobject]@{
+                    Success           = $false
+                    Version           = ''
+                    ExitCode          = $code
+                    Win32ErrorCode    = 0
+                    IsPolicyBlocked   = $blocked
+                    DiagnosticMessage = Format-ExecutableBlockDiagnostic -ExitCode $code -Win32ErrorCode 0 -ErrorMessage $stderr
+                }
+            }
+        }
+        catch {
+            $baseEx = $_.Exception.GetBaseException()
+            $win32Code = if ($baseEx -is [ComponentModel.Win32Exception]) { [int]$baseEx.NativeErrorCode } else { 0 }
+            $blocked = Test-CodeIntegrityBlockedCode -ExitCode 0 -Win32ErrorCode $win32Code
+            $lastResult = [pscustomobject]@{
+                Success           = $false
+                Version           = ''
+                ExitCode          = 0
+                Win32ErrorCode    = $win32Code
+                IsPolicyBlocked   = $blocked
+                DiagnosticMessage = Format-ExecutableBlockDiagnostic -ExitCode 0 -Win32ErrorCode $win32Code -ErrorMessage $baseEx.Message
+            }
+        }
+        finally {
+            if ($null -ne $proc) { $proc.Dispose() }
+        }
+        if ($attempt -lt $attempts) {
+            Start-Sleep -Milliseconds ($RetryDelayMs * $attempt)
+        }
+    }
+
+    return $lastResult
+}
+
 function Get-LocalOpenSshDirectory {
     $sysBase = if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) { $env:SystemRoot } else { $env:WINDIR }
     if ([string]::IsNullOrWhiteSpace($sysBase)) { return $null }
@@ -757,10 +886,93 @@ function Get-PortableEffectiveSshCommandPath($Paths = $null) {
     return $null
 }
 
+function Get-LocalPythonExecutablePath {
+    $candidates = New-Object Collections.Generic.List[string]
+    foreach ($baseDir in @(
+        $env:ProgramW6432,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $script:HostLocalAppData
+    )) {
+        if ([string]::IsNullOrWhiteSpace($baseDir)) { continue }
+        foreach ($subRoot in @($baseDir, (Join-Path $baseDir 'Programs\Python'))) {
+            if (Test-Path -LiteralPath $subRoot -PathType Container) {
+                foreach ($pyDir in @(Get-ChildItem -LiteralPath $subRoot -Directory -Filter 'Python3*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                    $candidates.Add((Join-Path $pyDir.FullName 'python.exe'))
+                }
+            }
+        }
+    }
+    foreach ($regBase in @(
+        'HKLM:\SOFTWARE\Python\PythonCore',
+        'HKLM:\SOFTWARE\WOW6432Node\Python\PythonCore',
+        'HKCU:\SOFTWARE\Python\PythonCore'
+    )) {
+        try {
+            if (Test-Path -LiteralPath $regBase) {
+                foreach ($verKey in @(Get-ChildItem -LiteralPath $regBase -ErrorAction SilentlyContinue | Sort-Object PSChildName -Descending)) {
+                    $ipPath = Join-Path $verKey.PSPath 'InstallPath'
+                    if (Test-Path -LiteralPath $ipPath) {
+                        $ipKey = Get-Item -LiteralPath $ipPath -ErrorAction SilentlyContinue
+                        if ($ipKey) {
+                            $exeVal = $ipKey.GetValue('ExecutablePath')
+                            if ($exeVal) { $candidates.Add(([string]$exeVal).Trim().Trim('"')) }
+                            $dirVal = $ipKey.GetValue('')
+                            if ($dirVal) { $candidates.Add((Join-Path ([string]$dirVal).Trim().Trim('"') 'python.exe')) }
+                        }
+                    }
+                }
+            }
+        }
+        catch {}
+    }
+    $rawHostPath = if ($script:HostPath) { $script:HostPath } else { $env:PATH }
+    if (-not [string]::IsNullOrWhiteSpace($rawHostPath)) {
+        foreach ($entry in ($rawHostPath -split ';')) {
+            $trimmed = $entry.Trim().Trim('"')
+            if (-not [string]::IsNullOrWhiteSpace($trimmed) -and [IO.Path]::IsPathRooted($trimmed)) {
+                $candidates.Add((Join-Path $trimmed 'python.exe'))
+            }
+        }
+    }
+
+    $portablePrefix = ([IO.Path]::GetFullPath($root)).TrimEnd('\') + '\'
+    $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($cand in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+        try {
+            $full = [IO.Path]::GetFullPath($cand)
+            if (-not $seen.Add($full)) { continue }
+            if ([IO.Path]::GetFileName($full) -ine 'python.exe') { continue }
+            if ($full.StartsWith($portablePrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            # WindowsApps の Microsoft Store スタブエイリアス（0バイト再パースポイント）を厳格除外
+            if ($full -imatch '[\\\/]Microsoft[\\\/]WindowsApps[\\\/]') { continue }
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+            $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+            if (-not $item -or $item.Length -le 0) { continue }
+            if (-not (Test-TrustedExecutableSignature $full)) { continue }
+            $probe = Invoke-PythonExecutableProbe -PythonExePath $full -MaxAttempts 1
+            if ($probe.Success) {
+                $pyDir = Split-Path -LiteralPath $full
+                return [pscustomobject]@{
+                    Path       = $full
+                    PythonDir  = $pyDir
+                    ScriptsDir = Join-Path $pyDir 'Scripts'
+                    Version    = $probe.Version
+                }
+            }
+        }
+        catch {}
+    }
+    return $null
+}
+
 function Set-PortableChildEnvironment(
     [Diagnostics.ProcessStartInfo]$Info,
     [hashtable]$ExtraEnvironment = @{},
-    [switch]$IncludeGitPath
+    [switch]$IncludeGitPath,
+    [switch]$IncludePythonPath
 ) {
     $paths = Get-PortableIsolationPaths
     Ensure-PortableProfileDirectories $paths
@@ -772,6 +984,8 @@ function Set-PortableChildEnvironment(
             $key -like 'GIT_*' -or
             $key -like 'GCM_*' -or
             $key -like 'NPM_CONFIG_*' -or
+            $key -like 'PYTHON*' -or
+            $key -like 'PIP_*' -or
             $key -in @(
                 'ELECTRON_RUN_AS_NODE',
                 'SSH_AUTH_SOCK',
@@ -782,6 +996,13 @@ function Set-PortableChildEnvironment(
                 'XDG_STATE_HOME',
                 'XDG_CACHE_HOME',
                 'PLAYWRIGHT_BROWSERS_PATH',
+                'VIRTUAL_ENV',
+                'VIRTUAL_ENV_PROMPT',
+                'CONDA_PREFIX',
+                'CONDA_DEFAULT_ENV',
+                'CONDA_PYTHON_EXE',
+                'PY_PYTHON',
+                'PYLAUNCHER_DRYRUN',
                 'OneDrive',
                 'OneDriveConsumer',
                 'OneDriveCommercial'
@@ -834,15 +1055,25 @@ function Set-PortableChildEnvironment(
         $Info.EnvironmentVariables.Remove('GIT_SSH')
     }
 
-    # 5. npm 設定・キャッシュの閉じ込め
+    # 5. npm 設定・キャッシュおよび Python/pip の閉じ込め
     $Info.EnvironmentVariables['npm_config_cache']           = $paths.NpmCacheDir
     $Info.EnvironmentVariables['npm_config_userconfig']      = $paths.NpmUserConfig
     $Info.EnvironmentVariables['npm_config_update_notifier'] = 'false'
+    $Info.EnvironmentVariables['PYTHONUSERBASE']                = $paths.PythonUserBase
+    $Info.EnvironmentVariables['PIP_CACHE_DIR']                 = $paths.PipCacheDir
+    $Info.EnvironmentVariables['PIP_CONFIG_FILE']               = $paths.PipConfigFile
+    $Info.EnvironmentVariables['PIP_DISABLE_PIP_VERSION_CHECK'] = '1'
     $Info.EnvironmentVariables['PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD'] = '1'
     $Info.EnvironmentVariables['PORTABLE_ENV_INITIALIZED'] = '1'
 
     if ($IncludeGitPath) {
         Set-PortableGitEnvironment $Info
+        if (Get-Command Set-PortablePythonEnvironment -ErrorAction SilentlyContinue) {
+            Set-PortablePythonEnvironment $Info
+        }
+    }
+    elseif ($IncludePythonPath -and (Get-Command Set-PortablePythonEnvironment -ErrorAction SilentlyContinue)) {
+        Set-PortablePythonEnvironment $Info
     }
 
     foreach ($k in $ExtraEnvironment.Keys) {

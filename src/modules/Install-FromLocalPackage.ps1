@@ -1,6 +1,6 @@
 # ============================================================
 # Install-FromLocalPackage.ps1
-# アップデート管理 [7] ローカルファイル (.zip / .vsix / .tgz) からのオフライン更新
+# アップデート管理 [8] ローカルファイル (.zip / .vsix / .tgz) からのオフライン更新
 # ============================================================
 
 function Test-ZipContainsMinGit([string]$ZipPath) {
@@ -19,6 +19,28 @@ function Test-ZipContainsMinGit([string]$ZipPath) {
     finally { $archive.Dispose() }
 }
 
+function Test-ZipContainsPythonEmbeddable([string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $hasPythonExe = $false
+        $hasPthFile   = $false
+        $hasStdlibZip = $false
+        $hasCodeExe   = $false
+        $hasGitExe    = $false
+        foreach ($entry in $archive.Entries) {
+            $norm = $entry.FullName -replace '\\', '/'
+            if ($norm -ieq 'python.exe' -or $norm -imatch '^[^/]+/python\.exe$')   { $hasPythonExe = $true }
+            if ($norm -imatch '^(?:[^/]+/)?python\d*\._pth$')                      { $hasPthFile   = $true }
+            if ($norm -imatch '^(?:[^/]+/)?python\d+\.zip$')                       { $hasStdlibZip = $true }
+            if ($norm -ieq 'cmd/git.exe' -or $norm -imatch '^[^/]+/cmd/git\.exe$') { $hasGitExe    = $true }
+            if ($norm -ieq 'Code.exe' -or $norm -imatch '^[^/]+/Code\.exe$')       { $hasCodeExe   = $true }
+        }
+        return ($hasPythonExe -and $hasPthFile -and $hasStdlibZip -and -not $hasCodeExe -and -not $hasGitExe)
+    }
+    finally { $archive.Dispose() }
+}
+
 function Install-FromLocalPackage {
     $candidates = @(Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue | Where-Object {
         $_.Extension -in @('.zip', '.vsix', '.tgz')
@@ -30,7 +52,7 @@ function Install-FromLocalPackage {
             Write-Host "  [$($i + 1)] $($candidates[$i].Name) ($sizeMb MB)"
         }
     }
-    $prompt = if ($candidates.Count -gt 0) { '番号 または .zip / .vsix / .tgz のファイルパス（空欄で戻る）' } else { '.zip (VSCode/MinGit) / .vsix (Cline等) / .tgz (MCP) のパス（空欄で戻る）' }
+    $prompt = if ($candidates.Count -gt 0) { '番号 または .zip / .vsix / .tgz のファイルパス（空欄で戻る）' } else { '.zip (VSCode/MinGit/Python) / .vsix (Cline等) / .tgz (MCP) のパス（空欄で戻る）' }
     $raw = (Read-Host $prompt).Trim().Trim('"')
     if (-not $raw) { return }
     $pkgPath = $raw
@@ -51,6 +73,16 @@ function Install-FromLocalPackage {
             [void](Clear-PortableUpdateTmp)
             $afterGit = Get-InstalledPortableGitInfo
             Write-Host "[完了] ポータブル Git の適用が完了しました: $($afterGit.Version)" -ForegroundColor Green
+        }
+        elseif (Test-ZipContainsPythonEmbeddable $pkgPath) {
+            if (-not (Confirm-Action "ZIP ファイルからポータブル Python (Embeddable) を更新しますか？ ($(Split-Path -Leaf $pkgPath))")) { return }
+            if (-not (Wait-PortableCodeClosed -Required $false)) { return }
+            if (-not (Wait-PortablePythonClosed -Required $true)) { return }
+            Install-PortablePython -LocalZipPath $pkgPath -Force
+            Initialize-Portable
+            [void](Clear-PortableUpdateTmp)
+            $afterPy = Get-InstalledPortablePythonInfo
+            Write-Host "[完了] ポータブル Python の適用が完了しました: $($afterPy.Version)" -ForegroundColor Green
         }
         else {
             if (Confirm-Action "ZIP ファイルから VSCode 本体を更新しますか？ ($(Split-Path -Leaf $pkgPath))") {

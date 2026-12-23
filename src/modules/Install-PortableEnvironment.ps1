@@ -321,17 +321,19 @@ function Install-PortableEnvironment {
 
         Write-PortableStage 4 'ポータブル Git を確認しています'
         Install-PortableGit
-        Write-PortableStage 5 'Playwright MCP を確認しています'
+        Write-PortableStage 5 'ポータブル Python (Embeddable) を確認しています'
+        Install-PortablePython
+        Write-PortableStage 6 'Playwright MCP を確認しています'
         $mcpRoot = Join-Path $cline 'mcp\playwright'
         [void](Install-PortablePlaywrightMcp)
-        Write-PortableStage 6 'ローカル Microsoft Edge を確認しています'
+        Write-PortableStage 7 'ローカル Microsoft Edge を確認しています'
         $edgeExe = Get-LocalEdgeExecutablePath
         if (-not $edgeExe) {
             throw 'ローカル PC に Microsoft Edge (msedge.exe) が見つかりません。Microsoft Edge をインストールしてから再実行してください。'
         }
         Remove-LegacyPortableBrowsers -BrowserPath (Join-Path $mcpRoot 'browsers')
         Initialize-Portable
-        Write-PortableStage 7 'ブラウザーと MCP の動作を確認しています'
+        Write-PortableStage 8 'ブラウザーと MCP の動作を確認しています'
         Invoke-PortableNode @((Join-Path $mcpRoot 'verify-mcp.js'))
     }
     finally {
@@ -344,5 +346,12 @@ function Install-PortableEnvironment {
     } else {
         'Git'
     }
-    Write-Host "[Ready] Portable VS Code / Japanese / $gitReadyTag / Cline / Playwright MCP: $root" -ForegroundColor Green
+    $pyReadyTag = if ($null -ne $script:PortablePythonState -and $script:PortablePythonState.Mode -eq 'Host') {
+        'Host-Python (isolated)'
+    } elseif ($null -ne $script:PortablePythonState -and $script:PortablePythonState.Mode -eq 'Unavailable') {
+        'Python-Unavailable (policy)'
+    } else {
+        'Python'
+    }
+    Write-Host "[Ready] Portable VS Code / Japanese / $gitReadyTag / $pyReadyTag / Cline / Playwright MCP: $root" -ForegroundColor Green
 }

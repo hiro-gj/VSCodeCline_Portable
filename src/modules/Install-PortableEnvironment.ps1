@@ -339,6 +339,9 @@ function Install-PortableEnvironment {
     finally {
         Complete-PortableStage
     }
+    if (Get-Command Clear-PortableUpdateTmp -ErrorAction SilentlyContinue) {
+        [void](Clear-PortableUpdateTmp)
+    }
     $gitReadyTag = if ($null -ne $script:PortableGitState -and $script:PortableGitState.Mode -eq 'Host') {
         'Host-Git (isolated)'
     } elseif ($null -ne $script:PortableGitState -and $script:PortableGitState.Mode -eq 'Unavailable') {

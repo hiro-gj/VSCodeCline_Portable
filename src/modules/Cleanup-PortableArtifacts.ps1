@@ -221,16 +221,71 @@ function Get-ClineHistoryTmpIndexPath {
     return (Join-Path $cline 'compatibility\tmp-refs-index.json')
 }
 
-function Read-ClineHistoryTmpIndex {
+function Test-IsPortableFileLocked([string]$FilePath) {
+    if ([string]::IsNullOrWhiteSpace($FilePath)) { return $false }
+    $stream = $null
+    try {
+        $ext = ConvertTo-ExtendedPath ([IO.Path]::GetFullPath((ConvertFrom-ExtendedPath $FilePath)))
+        if (-not [IO.File]::Exists($ext)) { return $false }
+        $stream = [IO.File]::Open($ext, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        return $false
+    }
+    catch [IO.IOException] {
+        return $true
+    }
+    catch {
+        return $false
+    }
+    finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Get-PortableRunningCodeSessionState {
+    if ($null -ne $script:PortableRunningCodeStateProvider) {
+        return (& $script:PortableRunningCodeStateProvider)
+    }
+    if (-not (Get-Command Get-RunningPortableProcesses -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]@{ IsRunning = $false; EarliestStartUtc = $null }
+    }
+    $running = @(Get-RunningPortableProcesses $root)
+    if ($running.Count -eq 0) {
+        return [pscustomobject]@{ IsRunning = $false; EarliestStartUtc = $null }
+    }
+    $earliest = $null
+    foreach ($procInfo in $running) {
+        try {
+            $p = Get-Process -Id $procInfo.Id -ErrorAction Stop
+            $stUtc = $p.StartTime.ToUniversalTime()
+            if ($null -eq $earliest -or $stUtc -lt $earliest) { $earliest = $stUtc }
+        }
+        catch {}
+    }
+    return [pscustomobject]@{ IsRunning = $true; EarliestStartUtc = $earliest }
+}
+
+function Read-ClineHistoryTmpIndex([string]$TmpDir = '') {
     $map = @{}
     $idxPath = Get-ClineHistoryTmpIndexPath
     if (-not (Test-Path -LiteralPath $idxPath -PathType Leaf)) { return $map }
+    $effectiveTmp = if (-not [string]::IsNullOrWhiteSpace($TmpDir)) { $TmpDir } else { (Get-PortableIsolationPaths).TmpDir }
     try {
         $raw = [IO.File]::ReadAllText((ConvertTo-ExtendedPath $idxPath), [Text.Encoding]::UTF8)
         if ([string]::IsNullOrWhiteSpace($raw)) { return $map }
         $parsed = $raw | ConvertFrom-Json
         if ($parsed -and $parsed.entries) {
-            foreach ($prop in $parsed.entries.PSObject.Properties) { $map[$prop.Name] = $prop.Value }
+            foreach ($prop in $parsed.entries.PSObject.Properties) {
+                $val = $prop.Value
+                if ($null -ne $val -and $val.PSObject.Properties['tmpRelPaths']) {
+                    $normSet = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                    foreach ($rp in @($val.tmpRelPaths)) {
+                        $cleanRel = ConvertTo-ValidatedTmpRelativePath -RelativeCandidate ([string]$rp) -TmpDir $effectiveTmp
+                        if ($cleanRel) { [void]$normSet.Add($cleanRel) }
+                    }
+                    $val.tmpRelPaths = @($normSet)
+                }
+                $map[$prop.Name] = $val
+            }
         }
     }
     catch {}
@@ -262,26 +317,57 @@ function Write-ClineHistoryTmpIndex([hashtable]$EntriesMap) {
 
 function ConvertTo-ValidatedTmpRelativePath([string]$RelativeCandidate, [string]$TmpDir) {
     if ([string]::IsNullOrWhiteSpace($RelativeCandidate)) { return $null }
-    $clean = (($RelativeCandidate.Trim().Trim('"', "'") -replace '/', '\') -replace '\\+', '\').TrimStart('\')
-    if ([string]::IsNullOrWhiteSpace($clean) -or $clean.StartsWith('update\', [StringComparison]::OrdinalIgnoreCase) -or ($clean -ieq 'update')) {
+    $clean = (($RelativeCandidate.Trim() -replace '/', '\') -replace '\\+', '\').Trim('\', '"', "'", '`', ' ', "`t")
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
+    if ($clean.IndexOfAny([char[]]@('<', '>', ':', '"', '|', '?', '*')) -ge 0) { return $null }
+    if ($clean -match '[\x00-\x1F]') { return $null }
+    if ($clean.StartsWith('update\', [StringComparison]::OrdinalIgnoreCase) -or ($clean -ieq 'update')) {
+        return $null
+    }
+    if ($clean.StartsWith('npm-cache\', [StringComparison]::OrdinalIgnoreCase) -or ($clean -ieq 'npm-cache')) {
         return $null
     }
     $joined = Join-Path $TmpDir $clean
     if (-not (Test-PathWithinBaseDirectory -CandidatePath $joined -BaseDirectory $TmpDir)) { return $null }
     $baseFull = ([IO.Path]::GetFullPath($TmpDir)).TrimEnd('\') + '\'
-    return ([IO.Path]::GetFullPath($joined)).Substring($baseFull.Length)
+    $normFull = ([IO.Path]::GetFullPath($joined)).TrimEnd('\')
+    if ($normFull.Length -le $baseFull.Length) { return $null }
+    return $normFull.Substring($baseFull.Length)
+}
+
+function Split-JsonEscapedTmpCandidate([string]$RawTail, [string]$SeparatorSample) {
+    if ([string]::IsNullOrWhiteSpace($RawTail)) { return @() }
+    $cut = $RawTail
+    $bsCount = ([regex]::Match($SeparatorSample, '\\+')).Value.Length
+    if ($bsCount -ge 4) {
+        $mEsc = [regex]::Match($cut, '(?<!\\)\\{1,3}(?:["nrtbf]|u[0-9a-fA-F]{4})')
+        if ($mEsc.Success) { $cut = $cut.Substring(0, $mEsc.Index) }
+    }
+    else {
+        $mEsc = [regex]::Match($cut, '(?<!\\)(?:\\\\)*\\(?:["nrtbf]|u[0-9a-fA-F]{4})')
+        if ($mEsc.Success) { $cut = $cut.Substring(0, $mEsc.Index) }
+    }
+    $results = New-Object Collections.Generic.List[string]
+    $results.Add($cut)
+    $mToken = [regex]::Match($cut, '^([^\s,;)\]\}`'']+)')
+    if ($mToken.Success -and $mToken.Groups[1].Value -cne $cut) {
+        $results.Add($mToken.Groups[1].Value)
+    }
+    return $results.ToArray()
 }
 
 function Get-TmpRefsFromHistoryDirectory([string]$HistoryDir, [string]$TmpDir) {
     $refs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if (-not (Test-Path -LiteralPath $HistoryDir -PathType Container)) { return @() }
-    $rx = '(?i)[\\\/]+data[\\\/]+tmp[\\\/]+([^"\r\n<>|*?\x00-\x1F]+)'
+    $rx = '(?i)[\\\/]+data([\\\/]+)tmp[\\\/]+([^"\r\n<>|*?\x00-\x1F]+)'
     foreach ($file in @(Get-ChildItem -LiteralPath $HistoryDir -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
         try {
             $text = [IO.File]::ReadAllText((ConvertTo-ExtendedPath $file.FullName), [Text.Encoding]::UTF8)
             foreach ($m in [regex]::Matches($text, $rx)) {
-                $rel = ConvertTo-ValidatedTmpRelativePath -RelativeCandidate $m.Groups[1].Value -TmpDir $TmpDir
-                if ($rel) { [void]$refs.Add($rel) }
+                foreach ($cand in @(Split-JsonEscapedTmpCandidate -RawTail $m.Groups[2].Value -SeparatorSample $m.Groups[1].Value)) {
+                    $rel = ConvertTo-ValidatedTmpRelativePath -RelativeCandidate $cand -TmpDir $TmpDir
+                    if ($rel) { [void]$refs.Add($rel) }
+                }
             }
         }
         catch {}
@@ -367,16 +453,73 @@ function Get-CurrentClineHistorySnapshot([string]$TmpDir, [hashtable]$PreviousMa
     return $snapshot
 }
 
-function Sync-ClineHistoryTmpCleanup([switch]$Silent) {
+function Test-TmpPathReferencedByLiveHistory(
+    [string]$CandidateAbsPath,
+    [string]$TmpDir,
+    [Collections.Generic.HashSet[string]]$LiveRefs
+) {
+    if ($null -eq $LiveRefs -or $LiveRefs.Count -eq 0) { return $false }
+    try {
+        $baseFull = ([IO.Path]::GetFullPath((ConvertFrom-ExtendedPath $TmpDir))).TrimEnd('\') + '\'
+        $candFull = ([IO.Path]::GetFullPath((ConvertFrom-ExtendedPath $CandidateAbsPath))).TrimEnd('\')
+        if (-not $candFull.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $rel = $candFull.Substring($baseFull.Length)
+        if ($LiveRefs.Contains($rel)) { return $true }
+        $relPrefix = $rel + '\'
+        foreach ($lr in $LiveRefs) {
+            if ($lr.StartsWith($relPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+    }
+    catch {}
+    return $false
+}
+
+function Test-IsProtectedRootTmpEntry(
+    [IO.FileSystemInfo]$Item,
+    [string]$TmpDir,
+    [string]$UpdateTmpDir,
+    [string]$NpmCacheDir,
+    [psobject]$CodeState,
+    [Collections.Generic.HashSet[string]]$LiveRefs
+) {
+    if ($null -eq $Item) { return $true }
+    if ($Item.FullName -ieq $UpdateTmpDir -or $Item.Name -ieq 'update') { return $true }
+    if ($Item.FullName -ieq $NpmCacheDir -or $Item.Name -ieq 'npm-cache') { return $true }
+    if ($Item.Name -imatch '^(?:portable-tests|mock-host)-') { return $true }
+    if (Test-TmpPathReferencedByLiveHistory -CandidateAbsPath $Item.FullName -TmpDir $TmpDir -LiveRefs $LiveRefs) {
+        return $true
+    }
+    if ($null -ne $CodeState -and $CodeState.IsRunning -and ($Item.Name -imatch '^vscode-')) {
+        if ($null -eq $CodeState.EarliestStartUtc) { return $true }
+        $activeCutoffUtc = ([datetime]$CodeState.EarliestStartUtc).AddSeconds(-15)
+        if ($Item.LastWriteTimeUtc -ge $activeCutoffUtc -or $Item.CreationTimeUtc -ge $activeCutoffUtc) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Sync-ClineHistoryTmpCleanup([switch]$Silent, [switch]$ActiveWatch, [switch]$SessionEnding) {
     $paths        = Get-PortableIsolationPaths
     $tmpDir       = $paths.TmpDir
     $updateTmpDir = $paths.UpdateTmpDir
+    $npmCacheDir  = $paths.NpmCacheDir
     if (-not (Test-Path -LiteralPath $tmpDir -PathType Container)) {
         return [pscustomobject]@{ RemovedHistoryCount = 0; DeletedTmpCount = 0 }
     }
 
-    $previousMap = Read-ClineHistoryTmpIndex
+    $previousMap = Read-ClineHistoryTmpIndex -TmpDir $tmpDir
     $currentMap  = Get-CurrentClineHistorySnapshot -TmpDir $tmpDir -PreviousMap $previousMap
+    $codeState   = if ($SessionEnding) {
+        [pscustomobject]@{ IsRunning = $false; EarliestStartUtc = $null }
+    } else {
+        $detectedState = Get-PortableRunningCodeSessionState
+        if ($ActiveWatch -and -not $detectedState.IsRunning) {
+            [pscustomobject]@{ IsRunning = $true; EarliestStartUtc = $null }
+        } else {
+            $detectedState
+        }
+    }
 
     $liveRefs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $currentMap.Values) {
@@ -390,11 +533,10 @@ function Sync-ClineHistoryTmpCleanup([switch]$Silent) {
         }
     }
 
-    $deletedTmpCount = 0
-    if ($removedEntries.Count -gt 0) {
-        $toDeleteAbs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-        $clineTmpDir = Join-Path $tmpDir 'cline'
+    $toDeleteAbs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $clineTmpDir = Join-Path $tmpDir 'cline'
 
+    if ($removedEntries.Count -gt 0) {
         foreach ($rem in $removedEntries) {
             # 1) 削除履歴が JSON 内で明示参照していた data/tmp ファイル（残存履歴から未参照のもの）
             foreach ($rel in @($rem.tmpRelPaths)) {
@@ -402,55 +544,96 @@ function Sync-ClineHistoryTmpCleanup([switch]$Silent) {
                     [void]$toDeleteAbs.Add((Join-Path $tmpDir $rel))
                 }
             }
-            # 2) data/tmp 直下および data/tmp/cline 配下で履歴 ID を名前に含むエントリ（update 領域は除外）
+            # 2) data/tmp 直下および data/tmp/cline 配下で履歴 ID を名前に含むエントリ（保護対象は除外）
             if ($rem.id -and ([string]$rem.id).Length -ge 6) {
                 foreach ($scanDir in @($tmpDir, $clineTmpDir)) {
                     if (-not (Test-Path -LiteralPath $scanDir -PathType Container)) { continue }
                     foreach ($item in @(Get-ChildItem -LiteralPath $scanDir -Force -ErrorAction SilentlyContinue)) {
-                        if ($item.FullName -ieq $updateTmpDir) { continue }
+                        if ($scanDir -ieq $tmpDir -and (Test-IsProtectedRootTmpEntry -Item $item -TmpDir $tmpDir -UpdateTmpDir $updateTmpDir -NpmCacheDir $npmCacheDir -CodeState $codeState -LiveRefs $liveRefs)) { continue }
                         if ($item.Name.IndexOf([string]$rem.id, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                             [void]$toDeleteAbs.Add($item.FullName)
                         }
                     }
                 }
             }
-            # 3) data/tmp/cline 配下でファイル名タイムスタンプまたは更新時刻が削除履歴の稼働時間窓に属する未参照ログ
-            if (Test-Path -LiteralPath $clineTmpDir -PathType Container) {
-                $winStart = [long]$rem.startedAtMs - 5000L
-                $winEnd   = [long]$rem.endedAtMs + 60000L
-                foreach ($f in @(Get-ChildItem -LiteralPath $clineTmpDir -File -ErrorAction SilentlyContinue)) {
-                    $rel = 'cline\' + $f.Name
-                    if ($liveRefs.Contains($rel)) { continue }
-                    $fileTsMs = if ($f.Name -match '-(\d{13})-[0-9a-zA-Z]+\.log$') {
-                        [long]$Matches[1]
-                    } else {
-                        ConvertTo-UnixTimeMilliseconds $f.LastWriteTimeUtc
+            # 3) data/tmp/cline 配下および data/tmp 直下 Cline 既知一時ファイルの稼働時間窓一致エントリ
+            $winStart = [long]$rem.startedAtMs - 5000L
+            $winEnd   = [long]$rem.endedAtMs + 60000L
+            if ($winStart -gt 0 -and $winEnd -ge $winStart) {
+                if (Test-Path -LiteralPath $clineTmpDir -PathType Container) {
+                    foreach ($f in @(Get-ChildItem -LiteralPath $clineTmpDir -File -ErrorAction SilentlyContinue)) {
+                        $rel = 'cline\' + $f.Name
+                        if ($liveRefs.Contains($rel)) { continue }
+                        $fileTsMs = if ($f.Name -match '-(\d{13})-[0-9a-zA-Z]+\.log$') { [long]$Matches[1] } else { ConvertTo-UnixTimeMilliseconds $f.LastWriteTimeUtc }
+                        if ($fileTsMs -ge $winStart -and $fileTsMs -le $winEnd) {
+                            $overlapsLive = $false
+                            foreach ($live in $currentMap.Values) {
+                                if ($fileTsMs -ge ([long]$live.startedAtMs - 5000L) -and $fileTsMs -le ([long]$live.endedAtMs + 60000L)) { $overlapsLive = $true; break }
+                            }
+                            if (-not $overlapsLive) { [void]$toDeleteAbs.Add($f.FullName) }
+                        }
                     }
-                    if ($winStart -gt 0 -and $winEnd -ge $winStart -and $fileTsMs -ge $winStart -and $fileTsMs -le $winEnd) {
+                }
+                foreach ($rf in @(Get-ChildItem -LiteralPath $tmpDir -File -Force -ErrorAction SilentlyContinue)) {
+                    if ($rf.Name -notmatch '^(?:temp_image_(\d{13})\..+|cline-remote-.+\.md)$') { continue }
+                    if ($liveRefs.Contains($rf.Name)) { continue }
+                    $rfTsMs = if ($Matches[1]) { [long]$Matches[1] } else { ConvertTo-UnixTimeMilliseconds $rf.LastWriteTimeUtc }
+                    if ($rfTsMs -ge $winStart -and $rfTsMs -le $winEnd) {
                         $overlapsLive = $false
                         foreach ($live in $currentMap.Values) {
-                            if ($fileTsMs -ge ([long]$live.startedAtMs - 5000L) -and $fileTsMs -le ([long]$live.endedAtMs + 60000L)) {
-                                $overlapsLive = $true
-                                break
-                            }
+                            if ($rfTsMs -ge ([long]$live.startedAtMs - 5000L) -and $rfTsMs -le ([long]$live.endedAtMs + 60000L)) { $overlapsLive = $true; break }
                         }
-                        if (-not $overlapsLive) { [void]$toDeleteAbs.Add($f.FullName) }
+                        if (-not $overlapsLive) { [void]$toDeleteAbs.Add($rf.FullName) }
                     }
                 }
             }
         }
+    }
 
-        # 4) 全履歴削除により残存履歴が 0 件になった場合は data/tmp/cline 内の残存ファイルを一掃
-        if ($currentMap.Count -eq 0 -and (Test-Path -LiteralPath $clineTmpDir -PathType Container)) {
+    # 4) 残存履歴が 0 件の場合（全履歴削除直後・起動時初期化・定期同期）は data/tmp/cline および data/tmp 直下の不要一時物を一掃
+    $isImmediateSweep = ($removedEntries.Count -gt 0) -or $SessionEnding.IsPresent -or (-not $codeState.IsRunning)
+    $recentGuardUtc   = (Get-Date).ToUniversalTime().AddSeconds(-10)
+    if ($currentMap.Count -eq 0) {
+        if (Test-Path -LiteralPath $clineTmpDir -PathType Container) {
             foreach ($f in @(Get-ChildItem -LiteralPath $clineTmpDir -Force -ErrorAction SilentlyContinue)) {
+                if (-not $isImmediateSweep -and ($f.LastWriteTimeUtc -ge $recentGuardUtc -or $f.CreationTimeUtc -ge $recentGuardUtc)) { continue }
                 [void]$toDeleteAbs.Add($f.FullName)
             }
         }
+        foreach ($item in @(Get-ChildItem -LiteralPath $tmpDir -Force -ErrorAction SilentlyContinue)) {
+            if ($item.FullName -ieq $clineTmpDir) { continue }
+            if (Test-IsProtectedRootTmpEntry -Item $item -TmpDir $tmpDir -UpdateTmpDir $updateTmpDir -NpmCacheDir $npmCacheDir -CodeState $codeState -LiveRefs $liveRefs) { continue }
+            if (-not $isImmediateSweep -and ($item.LastWriteTimeUtc -ge $recentGuardUtc -or $item.CreationTimeUtc -ge $recentGuardUtc)) { continue }
+            [void]$toDeleteAbs.Add($item.FullName)
+        }
+    }
+    elseif ($SessionEnding.IsPresent -or (-not $codeState.IsRunning)) {
+        # 5) 履歴残存時のセッション終了・非稼働時残骸回収（未参照かつロック解放済みのセッション一時物のみ）
+        foreach ($item in @(Get-ChildItem -LiteralPath $tmpDir -Force -ErrorAction SilentlyContinue)) {
+            if ($item.FullName -ieq $clineTmpDir) { continue }
+            if (Test-IsProtectedRootTmpEntry -Item $item -TmpDir $tmpDir -UpdateTmpDir $updateTmpDir -NpmCacheDir $npmCacheDir -CodeState $codeState -LiveRefs $liveRefs) { continue }
+            $isSessionArtifact = ($item.Name -imatch '^vscode-') -or
+                ($item.Name -in @('__pycache__', 'chrome-debug-profile', 'system-commandline-sentinel-files', 'chrome_installer.log')) -or
+                (-not $item.PSIsContainer -and ($item.Name -imatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$'))
+            if ($isSessionArtifact) {
+                [void]$toDeleteAbs.Add($item.FullName)
+            }
+        }
+    }
 
-        foreach ($absPath in $toDeleteAbs) {
-            if ($absPath -ieq $updateTmpDir -or (Test-PathWithinBaseDirectory -CandidatePath $absPath -BaseDirectory $updateTmpDir)) { continue }
-            $res = Remove-PortablePathSafely -TargetPath $absPath -AllowedBaseDirectory $tmpDir
-            if ($res.Deleted) { $deletedTmpCount++ }
+    $deletedTmpCount = 0
+    foreach ($absPath in $toDeleteAbs) {
+        if ($absPath -ieq $updateTmpDir -or (Test-PathWithinBaseDirectory -CandidatePath $absPath -BaseDirectory $updateTmpDir)) { continue }
+        if ($absPath -ieq $npmCacheDir -or (Test-PathWithinBaseDirectory -CandidatePath $absPath -BaseDirectory $npmCacheDir)) { continue }
+        if (Test-TmpPathReferencedByLiveHistory -CandidateAbsPath $absPath -TmpDir $tmpDir -LiveRefs $liveRefs) { continue }
+        if (Test-IsPortableFileLocked $absPath) { continue }
+        $res = Remove-PortablePathSafely -TargetPath $absPath -AllowedBaseDirectory $tmpDir -MaxAttempts 1
+        if ($res.Deleted) { $deletedTmpCount++ }
+    }
+
+    if ($currentMap.Count -eq 0 -and (Test-Path -LiteralPath $clineTmpDir -PathType Container)) {
+        if (@(Get-ChildItem -LiteralPath $clineTmpDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+            [void](Remove-PortablePathSafely -TargetPath $clineTmpDir -AllowedBaseDirectory $tmpDir -MaxAttempts 1)
         }
     }
 

@@ -68,7 +68,7 @@ try {
 
         if ($shouldSync) {
             $pollWatch.Restart()
-            try { [void](Sync-ClineHistoryTmpCleanup -Silent) } catch {}
+            try { [void](Sync-ClineHistoryTmpCleanup -Silent -ActiveWatch) } catch {}
         }
 
         $running = @(Get-RunningPortableProcesses $root)
@@ -76,7 +76,8 @@ try {
             $seenCode = $true
         }
         elseif ($seenCode -or $graceWatch.Elapsed.TotalSeconds -ge 15) {
-            try { [void](Sync-ClineHistoryTmpCleanup -Silent) } catch {}
+            if ($seenCode) { Start-Sleep -Milliseconds 300 }
+            try { [void](Sync-ClineHistoryTmpCleanup -Silent -SessionEnding) } catch {}
             break
         }
         Start-Sleep -Milliseconds 1000

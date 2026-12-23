@@ -22,7 +22,14 @@ function Invoke-PortableCodeCli([string[]]$CliArgs) {
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
     $info.StandardErrorEncoding = [Text.Encoding]::UTF8
     $info.Arguments = (@($fullArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' ')
-    Set-PortableChildEnvironment -Info $info -ExtraEnvironment @{ ELECTRON_RUN_AS_NODE = '1' }
+    $updTmp = (Get-PortableIsolationPaths).UpdateTmpDir
+    [void][IO.Directory]::CreateDirectory($updTmp)
+    Set-PortableChildEnvironment -Info $info -ExtraEnvironment @{
+        ELECTRON_RUN_AS_NODE = '1'
+        TEMP                 = $updTmp
+        TMP                  = $updTmp
+        TMPDIR               = $updTmp
+    }
     $proc = [Diagnostics.Process]::Start($info)
     try {
         Wait-PortableProcess $proc 'VS Code 拡張機能を処理しています'
@@ -84,5 +91,6 @@ function Update-ClineOnline([string]$PrefetchedVersion, [switch]$AskOtherExtensi
     if ((Get-Command Set-PortableJapanese -ErrorAction SilentlyContinue) -and (Get-InstalledExtensionVersion 'MS-CEINTL.vscode-language-pack-ja')) {
         Set-PortableJapanese
     }
+    [void](Clear-PortableUpdateTmp)
     return $true
 }

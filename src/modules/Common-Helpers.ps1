@@ -24,6 +24,7 @@ $script:PortableProgressHandler    = $null
 $script:PortableGitState              = $null
 $script:PortableGitProbeHandler       = $null
 $script:PortableSignatureCheckHandler = $null
+$script:PortableDeferUpdateTmpCleanup = $false
 
 function Initialize-PortableConsoleEncoding {
     $script:SavedConsoleOutputEncoding = $null
@@ -309,6 +310,7 @@ function Get-PortableIsolationPaths {
         AppDataLocal        = Join-Path $appDataRoot 'Local'
         AppDataLocalLow     = Join-Path $appDataRoot 'LocalLow'
         TmpDir              = Join-Path $data 'tmp'
+        UpdateTmpDir        = Join-Path $data 'tmp\update'
         NpmCacheDir         = Join-Path $data 'tmp\npm-cache'
         ClineDir            = $clineRoot
         ClineDataDir        = Join-Path $clineRoot 'data'

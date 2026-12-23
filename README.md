@@ -66,7 +66,7 @@ VSCode の配置先は、常に **`src` の隣にある `VSCode` フォルダ**�
 ├─ src/
 │  ├─ Start-VSCodeCline_Portable.cmd          ランチャー本体（src 直下はこの 1 ファイルのみ）
 │  └─ modules/                                モジュール・スクリプト・テンプレート格納先
-│     ├─ Common-Helpers.ps1 / 他 *.ps1        起動・導入・更新・単体テスト処理
+│     ├─ Common-Helpers.ps1 / 他 *.ps1        起動・導入・更新・クリーンナップ・監視・単体テスト処理
 │     ├─ start-mcp.js / verify-mcp.js         MCP 起動・動作確認スクリプト
 │     └─ playwright-mcp-snapshot.md           Cline グローバルルール同梱テンプレート
 └─ VSCode/                                    Start-VSCodeCline_Portable.cmd の実行で自動生成
@@ -75,7 +75,9 @@ VSCode の配置先は、常に **`src` の隣にある `VSCode` フォルダ**�
       ├─ argv.json                            起動設定
       ├─ user-data/                           VSCode の設定・状態・ログ
       ├─ extensions/                          日本語パック・Cline 等の拡張機能
-      ├─ tmp/                                 導入・更新用の一時ファイル、Add-Type 一時領域、npm キャッシュ
+      ├─ tmp/                                 Cline 一時ログ・Add-Type 一時領域・npm キャッシュ
+      │  ├─ cline/                            Cline 稼働・履歴参照用の一時ログ（履歴削除と連動して自動削除）
+      │  └─ update/                           導入・更新専用の一時領域（更新完了時にフォルダごと一括削除）
       ├─ home/                                ポータブル仮想ホーム (USERPROFILE / HOME)
       │  ├─ .cline/                           Cline の設定ルート (CLINE_DIR かつ ~/.cline / 旧 data\cline から自動移行)
       │  │  ├─ rules/
@@ -106,6 +108,12 @@ VSCode の配置先は、常に **`src` の隣にある `VSCode` フォルダ**�
 - **Git / GitHub 認証情報**: Git Credential Manager (GCM) は Windows 資格情報マネージャー（OS 側）を使わず、`data\git\gcm-dpapi` に Windows DPAPI で暗号化保存します（平文保存禁止）。また MinGit システム設定からホスト側 Git 設定の `[include]` を遮断します。
 - **SSH 鍵・known_hosts**: `data\tools\bin` のシムおよび `GIT_SSH` 経由で MinGit 同梱 OpenSSH を使用し、`data\home\.ssh` 配下に保存します。NTFS 環境では `.ssh` および `gcm-dpapi` のアクセス権を実行ユーザーのみに制限します。
 - **一時ファイル・コマンド履歴**: `TEMP` / `TMP` を `data\tmp` に固定し、PowerShell 履歴やキャッシュも `data\appdata` 内に限定します。
+- **アップデート成果物・一時領域の自動クリーンナップ**:
+  - VSCode 本体のアップデート完了時に、`VSCode` 直下に残る旧世代の `VSCode-<platform>-<version>.zip` を自動削除し、現世代の ZIP のみ保持します（別名の任意 ZIP は削除しません）。
+  - アップデートおよび導入処理の一時ファイルは専用フォルダ `data\tmp\update` に集約し、更新完了時にフォルダごと一括削除します（一括更新 `[2]` では全要素完了後に 1 回だけ削除。ロールバック未完了のバックアップがある場合は保護マーカーにより保全）。
+- **Cline 履歴削除連動クリーンナップ**:
+  - VSCode 起動中に軽量ウォッチャー（`Watch-ClineHistoryTmp.ps1`）を常駐させ、Cline の履歴（SDK 4.x `sessions\` / Legacy 3.x `tasks\`）が削除されると同時に、該当する `data\tmp` 配下の一時ファイル（参照ファイル・履歴 ID 一致ファイル・稼働時間窓一致ログ）を削除します。全履歴削除時は `data\tmp\cline` 内を一掃します（`data\tmp\update` 配下は対象外、他履歴が参照中のファイルは保持）。
+  - 参照インデックス（`data\home\.cline\compatibility\tmp-refs-index.json`）には履歴 ID・時刻・`data\tmp` 相対パスのみを記録し、会話本文や API キー等の機密情報は保存しません。起動・初期化時にもオフライン補完を実行し、VSCode 終了後にウォッチャーは自動終了します。
 
 ### 別の場所・PC への移動
 
@@ -175,6 +183,7 @@ Git for Windows の公式リリースから軽量版の MinGit ZIP を取得し�
 
 - 更新前は、対象のポータブル版 VSCode と関連プロセス（MCP / Edge / Git）を終了してください。
 - 本体・MCP の更新では `data`・Cline 設定を保持し、ファイル入れ替えや動作確認に失敗した場合は更新前の状態への復元を試みます。
+- 更新が完了すると、旧世代の `VSCode-<platform>-<version>.zip`（現世代以外）およびアップデート用一時領域 `data\tmp\update` を自動削除します（キャンセル・失敗・ロールバック未完了時は削除しません）。
 - Playwright MCP の新規導入およびオンライン更新では、npm レジストリから最新の安定版 `@playwright/mcp` を取得し、ローカル PC の Microsoft Edge との接続・ツール一覧取得を自動検証します。
 - ローカル更新では、VSCode ZIP、MinGit ZIP、拡張機能の VSIX、または `@playwright/mcp` の TGZ を指定します。`VSCode` 直下のパッケージ（`.zip` / `.vsix` / `.tgz`）は候補として表示されます。
 - ローカルパッケージの適用自体はオンライン照会を行いません。また、メニュー表示前に不足する構成要素があればダウンロードが必要です。

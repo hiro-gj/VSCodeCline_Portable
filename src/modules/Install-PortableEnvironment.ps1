@@ -107,12 +107,13 @@ function Invoke-PortableNode([string[]]$NodeArgs, [hashtable]$Environment = @{},
 }
 
 function Ensure-PortableBootstrapNpm {
-    $npmRoot = Join-Path $data 'tmp\portable-npm'
+    $updTmp = (Get-PortableIsolationPaths).UpdateTmpDir
+    $npmRoot = Join-Path $updTmp 'portable-npm'
     $npmCli = Join-Path $npmRoot 'package\bin\npm-cli.js'
     if (-not (Test-Path -LiteralPath $npmCli -PathType Leaf)) {
         Initialize-NetworkConfig
         $npm = Invoke-RestMethod -Uri 'https://registry.npmjs.org/npm/10.9.2' -Headers @{ 'User-Agent' = 'VSCode-Portable-Launcher/1.0' } -TimeoutSec 30
-        $archive = Join-Path $data 'tmp\npm-10.9.2.tgz'
+        $archive = Join-Path $updTmp 'npm-10.9.2.tgz'
         Save-UrlToFile $npm.dist.tarball $archive '導入用 npm をダウンロードしています'
         $hash = [Security.Cryptography.SHA512]::Create()
         $stream = [IO.File]::OpenRead($archive)
@@ -187,9 +188,11 @@ function Install-PortablePlaywrightMcp([string]$TargetVersion = '', [string]$Loc
         Write-Host "[Setup] Installing Playwright MCP ($TargetVersion) with the VS Code Node runtime..."
     }
 
+    $updTmp = (Get-PortableIsolationPaths).UpdateTmpDir
+    [void][IO.Directory]::CreateDirectory($updTmp)
     $npmCli = Ensure-PortableBootstrapNpm
-    $stageDir = Join-Path $data ('tmp\mcp-stage-' + [guid]::NewGuid().ToString('N'))
-    $backupDir = Join-Path $data ('tmp\mcp-backup-' + [guid]::NewGuid().ToString('N'))
+    $stageDir = Join-Path $updTmp ('mcp-stage-' + [guid]::NewGuid().ToString('N'))
+    $backupDir = Join-Path $updTmp ('mcp-backup-' + [guid]::NewGuid().ToString('N'))
     $browserPath = Join-Path $mcpRoot 'browsers'
     $swapNames = @('node_modules', 'package.json', 'package-lock.json', 'portable-package.json')
     try {
@@ -197,7 +200,12 @@ function Install-PortablePlaywrightMcp([string]$TargetVersion = '', [string]$Loc
         Write-PortableJson (Join-Path $stageDir 'package.json') @{
             name = 'portable-playwright-mcp'; private = $true; dependencies = @{ '@playwright/mcp' = $depSpec }
         }
-        Invoke-PortableNode -NodeArgs @($npmCli, 'install', $installSpec, '--prefix', $stageDir, '--cache', (Join-Path $data 'tmp\npm-cache'), '--no-audit', '--no-fund', '--no-update-notifier', '--ignore-scripts', '--bin-links=false') -Environment @{ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1' } -WorkingDirectory $stageDir
+        Invoke-PortableNode -NodeArgs @($npmCli, 'install', $installSpec, '--prefix', $stageDir, '--cache', (Join-Path $updTmp 'npm-cache'), '--no-audit', '--no-fund', '--no-update-notifier', '--ignore-scripts', '--bin-links=false') -Environment @{
+            PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1'
+            TEMP                             = $updTmp
+            TMP                              = $updTmp
+            TMPDIR                           = $updTmp
+        } -WorkingDirectory $stageDir
         $stagedCli = Join-Path $stageDir 'node_modules\@playwright\mcp\cli.js'
         if (-not (Test-Path -LiteralPath $stagedCli -PathType Leaf)) {
             throw 'Playwright MCP の展開検証に失敗しました (cli.js が見つかりません)。'
@@ -278,6 +286,7 @@ function Update-McpOnline([object]$PrefetchedRelease) {
     }
     [void](Install-PortablePlaywrightMcp -TargetVersion $rel.Version -Force -VerifyAfterSwap)
     $afterVer = Get-InstalledPlaywrightMcpVersion
+    [void](Clear-PortableUpdateTmp)
     Write-Host "[完了] Playwright MCP バージョン: $afterVer （ローカル Microsoft Edge 連携・動作確認済み）" -ForegroundColor Green
     return $true
 }

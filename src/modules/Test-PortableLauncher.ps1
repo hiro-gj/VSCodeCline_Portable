@@ -419,6 +419,108 @@ try {
         $script:PortableGitProbeHandler       = $null
         $script:PortableGitState              = $null
     }
+
+    # 10. Verify obsolete VSCode ZIP removal, data\tmp\update folder cleanup, rollback protection, Cline history-linked tmp cleanup, and OWASP A01 boundary checks
+    . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $modulesRoot 'Cleanup-PortableArtifacts.ps1'), [Text.Encoding]::UTF8)))
+    Assert (Test-Path -LiteralPath (Join-Path $modulesRoot 'Watch-ClineHistoryTmp.ps1') -PathType Leaf) 'Watch-ClineHistoryTmp.ps1 missing in src\modules'
+    Assert ((Get-PortableIsolationPaths).UpdateTmpDir -eq (Join-Path $data 'tmp\update')) 'UpdateTmpDir path mismatch'
+
+    # (a) Obsolete VSCode ZIP archives removed; current and custom archives kept
+    [IO.File]::WriteAllText((Join-Path $root 'VSCode-win32-x64-1.98.0.zip'), 'old1')
+    [IO.File]::WriteAllText((Join-Path $root 'VSCode-win32-x64-1.99.0.zip'), 'old2')
+    [IO.File]::WriteAllText((Join-Path $root 'VSCode-win32-x64-1.100.0.zip'), 'current')
+    [IO.File]::WriteAllText((Join-Path $root 'custom-user-archive.zip'), 'keep')
+    [void](Remove-ObsoleteVSCodeZipArchives -KeepZipPath (Join-Path $root 'VSCode-win32-x64-1.100.0.zip') -CurrentVersion '1.100.0' -CurrentPlatform 'win32-x64-archive')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'VSCode-win32-x64-1.98.0.zip'))) '1.98.0 zip should be deleted'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'VSCode-win32-x64-1.99.0.zip'))) '1.99.0 zip should be deleted'
+    Assert (Test-Path -LiteralPath (Join-Path $root 'VSCode-win32-x64-1.100.0.zip')) 'Current 1.100.0 zip must be kept'
+    Assert (Test-Path -LiteralPath (Join-Path $root 'custom-user-archive.zip')) 'Custom user zip must not be deleted'
+
+    # (b) data\tmp\update whole-folder cleanup, defer flag, data\tmp\cline isolation, and incomplete rollback protection
+    $updDir   = (Get-PortableIsolationPaths).UpdateTmpDir
+    $clineTmp = Join-Path $data 'tmp\cline'
+    [void][IO.Directory]::CreateDirectory((Join-Path $updDir 'portable-npm'))
+    [IO.File]::WriteAllText((Join-Path $updDir 'MinGit-2.56.1-64-bit.zip'), 'gitzip')
+    [void][IO.Directory]::CreateDirectory($clineTmp)
+    [IO.File]::WriteAllText((Join-Path $clineTmp 'large-output-1760000005000-keep1.log'), 'live')
+
+    $script:PortableDeferUpdateTmpCleanup = $true
+    try {
+        $deferredRes = Clear-PortableUpdateTmp
+        Assert $deferredRes.Deferred 'Clear-PortableUpdateTmp must honor defer flag'
+        Assert (Test-Path -LiteralPath $updDir -PathType Container) 'Deferred cleanup must not delete data\tmp\update'
+    }
+    finally {
+        $script:PortableDeferUpdateTmpCleanup = $false
+    }
+    [void](Clear-PortableUpdateTmp)
+    Assert (-not (Test-Path -LiteralPath $updDir)) 'data\tmp\update folder must be deleted as a whole'
+    Assert (Test-Path -LiteralPath (Join-Path $clineTmp 'large-output-1760000005000-keep1.log')) 'Active Cline tmp file must remain untouched'
+
+    $rbDir = Join-Path $updDir 'vscode-update\inc01'
+    [void][IO.Directory]::CreateDirectory($rbDir)
+    [IO.File]::WriteAllText((Join-Path $rbDir 'rollback-incomplete.marker'), 'marker')
+    [IO.File]::WriteAllText((Join-Path $updDir 'npm-10.9.2.tgz'), 'tgz')
+    [void](Clear-PortableUpdateTmp)
+    Assert (Test-Path -LiteralPath (Join-Path $rbDir 'rollback-incomplete.marker')) 'Incomplete rollback backup must be protected'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $updDir 'npm-10.9.2.tgz'))) 'Non-protected update artifact should be deleted'
+    Remove-Item -LiteralPath $updDir -Recurse -Force
+
+    # (c) Cline history-linked tmp cleanup (SDK 4.x + Legacy 3.x + shared ref + drive relocation + traversal defense)
+    $s1Dir = Join-Path $cline 'data\sessions\1760000000000_sessA'
+    $s2Dir = Join-Path $cline 'data\sessions\1760000500000_sessB'
+    $t3Dir = Join-Path $cline 'data\tasks\1760000900000'
+    [void][IO.Directory]::CreateDirectory($s1Dir)
+    [void][IO.Directory]::CreateDirectory($s2Dir)
+    [void][IO.Directory]::CreateDirectory($t3Dir)
+    [void][IO.Directory]::CreateDirectory($updDir)
+    $fA = Join-Path $clineTmp 'large-output-1760000010000-aaa11.log'
+    $fB = Join-Path $clineTmp 'large-output-1760000510000-bbb22.log'
+    $fShared = Join-Path $clineTmp 'shared-output-1760000011000-sh1.log'
+    $fLegacy = Join-Path $clineTmp 'task-1760000900000.log'
+    $fUpdKeep = Join-Path $updDir 'keep-during-history-delete.tmp'
+    $outsideSecret = Join-Path $data 'home\.ssh\known_hosts'
+    [IO.File]::WriteAllText($fA, 'outA')
+    [IO.File]::WriteAllText($fB, 'outB')
+    [IO.File]::WriteAllText($fShared, 'shared')
+    [IO.File]::WriteAllText($fLegacy, 'legacy')
+    [IO.File]::WriteAllText($fUpdKeep, 'upd')
+    [IO.File]::WriteAllText((Join-Path $s1Dir '1760000000000_sessA.messages.json'), '{"ref":"E:\\Portable\\VSCode\\data\\tmp\\cline\\large-output-1760000010000-aaa11.log","shared":"E:\\Portable\\VSCode\\data\\tmp\\cline\\shared-output-1760000011000-sh1.log","evil":"E:\\Portable\\VSCode\\data\\tmp\\..\\home\\.ssh\\known_hosts","upd":"E:\\Portable\\VSCode\\data\\tmp\\update\\keep-during-history-delete.tmp"}')
+    [IO.File]::WriteAllText((Join-Path $s2Dir '1760000500000_sessB.messages.json'), '{"ref":"E:\\Portable\\VSCode\\data\\tmp\\cline\\large-output-1760000510000-bbb22.log","shared":"E:\\Portable\\VSCode\\data\\tmp\\cline\\shared-output-1760000011000-sh1.log"}')
+    [IO.File]::WriteAllText((Join-Path $t3Dir 'api_conversation_history.json'), '{"legacy":"ok"}')
+    [void](Sync-ClineHistoryTmpCleanup -Silent)
+
+    Remove-Item -LiteralPath $s1Dir -Recurse -Force
+    [void](Sync-ClineHistoryTmpCleanup -Silent)
+    Assert (-not (Test-Path -LiteralPath $fA)) 'Deleted session tmp file fA must be removed'
+    Assert (Test-Path -LiteralPath $fB) 'Remaining session tmp file fB must be kept'
+    Assert (Test-Path -LiteralPath $fShared) 'Shared tmp file referenced by remaining session must be kept'
+    Assert (Test-Path -LiteralPath $fUpdKeep) 'Update tmp file must not be deleted by history cleanup'
+    Assert (Test-Path -LiteralPath $outsideSecret) 'Traversal target outside data\tmp must never be deleted'
+
+    Remove-Item -LiteralPath $t3Dir -Recurse -Force
+    [void](Sync-ClineHistoryTmpCleanup -Silent)
+    Assert (-not (Test-Path -LiteralPath $fLegacy)) 'Deleted legacy task ID-matched tmp file must be removed'
+
+    Remove-Item -LiteralPath $s2Dir -Recurse -Force
+    [void](Sync-ClineHistoryTmpCleanup -Silent)
+    Assert (-not (Test-Path -LiteralPath $fB)) 'All history deleted: remaining cline tmp file must be removed'
+    Assert (-not (Test-Path -LiteralPath $fShared)) 'All history deleted: shared cline tmp file must be removed'
+    Assert (Test-Path -LiteralPath $fUpdKeep) 'All history deleted: update tmp file must still be untouched'
+
+    # (d) OWASP A01: Reparse point (junction) must not traverse into external target
+    $extTargetDir  = Join-Path $sandbox 'external-sensitive-dir'
+    $extTargetFile = Join-Path $extTargetDir 'keep-me.txt'
+    $junctionPath  = Join-Path $data 'tmp\junction-probe'
+    [void][IO.Directory]::CreateDirectory($extTargetDir)
+    [IO.File]::WriteAllText($extTargetFile, 'sensitive')
+    $null = New-Item -ItemType Junction -Path $junctionPath -Target $extTargetDir
+    $jRes = Remove-PortablePathSafely -TargetPath $junctionPath -AllowedBaseDirectory (Join-Path $data 'tmp')
+    Assert $jRes.Deleted 'Junction link itself should be deleted'
+    Assert (-not (Test-Path -LiteralPath $junctionPath)) 'Junction link should no longer exist'
+    Assert (Test-Path -LiteralPath $extTargetFile -PathType Leaf) 'External file behind junction must NEVER be deleted'
+    Remove-Item -LiteralPath $updDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host '[PASS] Obsolete VSCode ZIP cleanup, data\tmp\update cleanup, rollback protection, Cline history-linked cleanup, and OWASP A01 boundaries'
 }
 finally {
     # The target is the unique sandbox created above, never an application folder.

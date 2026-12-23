@@ -58,5 +58,8 @@ catch { exit 1 }
         }
     }
     finally { $process.Dispose() }
+    if ($env:PORTABLE_DISABLE_HISTORY_WATCHER -ne '1' -and (Get-Command Start-ClineHistoryTmpWatcher -ErrorAction SilentlyContinue)) {
+        Start-ClineHistoryTmpWatcher
+    }
     Write-Host '起動要求を送信しました。既存のポータブル版がある場合は、そのウィンドウが使用されます。'
 }

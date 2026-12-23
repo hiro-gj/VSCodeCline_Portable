@@ -48,6 +48,7 @@ function Install-FromLocalPackage {
             if (-not (Wait-PortableCodeClosed -Required $false)) { return }
             Install-PortableGit -LocalZipPath $pkgPath -Force
             Initialize-Portable
+            [void](Clear-PortableUpdateTmp)
             $afterGit = Get-InstalledPortableGitInfo
             Write-Host "[完了] ポータブル Git の適用が完了しました: $($afterGit.Version)" -ForegroundColor Green
         }
@@ -65,12 +66,14 @@ function Install-FromLocalPackage {
         if ((Get-Command Set-PortableJapanese -ErrorAction SilentlyContinue) -and (Get-InstalledExtensionVersion 'MS-CEINTL.vscode-language-pack-ja')) {
             Set-PortableJapanese
         }
+        [void](Clear-PortableUpdateTmp)
         Write-Host "[完了] VSIX の適用が完了しました: $(Split-Path -Leaf $pkgPath)" -ForegroundColor Green
     }
     elseif ($ext -ieq '.tgz') {
         if (-not (Confirm-Action "TGZ から Playwright MCP をインストール／更新しますか？ ($(Split-Path -Leaf $pkgPath))")) { return }
         if (-not (Wait-PortableCodeClosed -Required $false)) { return }
         [void](Install-PortablePlaywrightMcp -LocalTarball $pkgPath -Force -VerifyAfterSwap)
+        [void](Clear-PortableUpdateTmp)
         $afterMcp = Get-InstalledPlaywrightMcpVersion
         Write-Host "[完了] Playwright MCP の適用が完了しました: $afterMcp" -ForegroundColor Green
     }

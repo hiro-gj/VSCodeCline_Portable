@@ -121,6 +121,7 @@ function Set-PortableLauncherShortcut {
 $portableScriptFiles = @(
     'Common-Helpers.ps1'
     'Get-PortableMetadata.ps1'
+    'Cleanup-PortableArtifacts.ps1'
     'Initialize-Portable.ps1'
     'Start-Portable.ps1'
     'Copy-Optional.ps1'

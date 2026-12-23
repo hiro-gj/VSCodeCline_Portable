@@ -270,6 +270,9 @@ function Initialize-Portable {
     if (Get-Command Set-PortableMcpSettings -ErrorAction SilentlyContinue) {
         Set-PortableMcpSettings
     }
+    if (Get-Command Sync-ClineHistoryTmpCleanup -ErrorAction SilentlyContinue) {
+        try { [void](Sync-ClineHistoryTmpCleanup -Silent) } catch {}
+    }
 }
 
 function Open-PortableDataFolder {

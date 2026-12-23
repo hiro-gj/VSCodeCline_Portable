@@ -5,6 +5,8 @@ function Install-PortableGit([object]$TargetRelease = $null, [string]$LocalZipPa
     $explicitInstall = ($Force.IsPresent -or -not [string]::IsNullOrWhiteSpace($LocalZipPath))
 
     if ($explicitInstall -or -not (Test-Path -LiteralPath $gitExe -PathType Leaf)) {
+        $updTmp = (Get-PortableIsolationPaths).UpdateTmpDir
+        [void][IO.Directory]::CreateDirectory($updTmp)
         $archive = $null
         $expectedHash = ''
         $assetName = ''
@@ -32,14 +34,14 @@ function Install-PortableGit([object]$TargetRelease = $null, [string]$LocalZipPa
             $expectedHash = $Matches[1]
             $assetName = [string]$asset.name
             $fallbackVersionLabel = if ($release.tag_name) { ([string]$release.tag_name).Trim() -replace '^[vV]', '' } else { $assetName }
-            $archive = Join-Path $data ('tmp\' + $assetName)
+            $archive = Join-Path $updTmp $assetName
             if (-not (Test-Path -LiteralPath $archive -PathType Leaf) -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expectedHash) {
                 Save-UrlToFile $asset.browser_download_url $archive 'ポータブル Git をダウンロードしています'
             }
             if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expectedHash) { throw 'MinGit の SHA-256 検証に失敗しました。' }
         }
 
-        $stage = Join-Path $data ('tmp\git-' + [guid]::NewGuid().ToString('N'))
+        $stage = Join-Path $updTmp ('git-' + [guid]::NewGuid().ToString('N'))
         try {
             Expand-ZipArchiveFast $archive $stage 'ポータブル Git (MinGit) を展開中...'
             $stagedExe = Join-Path $stage 'cmd\git.exe'
@@ -87,11 +89,12 @@ function Repair-PortableGitFromCachedArchive {
         if (-not $asset -or $sha -notmatch '^[a-fA-F0-9]{64}$') { return $false }
         $safeLeaf = [IO.Path]::GetFileName($asset)
         if ($safeLeaf -cne $asset) { return $false }
-        $cachedZip = Join-Path $data ('tmp\' + $safeLeaf)
+        $updTmp = (Get-PortableIsolationPaths).UpdateTmpDir
+        $cachedZip = Join-Path $updTmp $safeLeaf
         if (-not (Test-Path -LiteralPath $cachedZip -PathType Leaf)) { return $false }
         if ((Get-FileHash -LiteralPath $cachedZip -Algorithm SHA256).Hash -ine $sha) { return $false }
 
-        $stage = Join-Path $data ('tmp\git-repair-' + [guid]::NewGuid().ToString('N'))
+        $stage = Join-Path $updTmp ('git-repair-' + [guid]::NewGuid().ToString('N'))
         try {
             Expand-ZipArchiveFast $cachedZip $stage 'ポータブル Git キャッシュから修復展開中...'
             $stagedExe = Join-Path $stage 'cmd\git.exe'
@@ -226,6 +229,7 @@ function Update-GitOnline([object]$PrefetchedRelease) {
     Initialize-Portable
     $afterGit = Get-InstalledPortableGitInfo
     $afterLabel = if ($afterGit) { $afterGit.Version } else { $rel.Version }
+    [void](Clear-PortableUpdateTmp)
     Write-Host "[完了] ポータブル Git バージョン: $afterLabel" -ForegroundColor Green
     return $true
 }

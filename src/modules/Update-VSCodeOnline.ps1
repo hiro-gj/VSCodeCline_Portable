@@ -151,7 +151,7 @@ function Save-VSCodeReleasePackage($CurrentInfo, $Release) {
     $partialPath = $zipPath + '.' + [guid]::NewGuid().ToString('N') + '.download'
     try {
         Write-Host "ダウンロード中: $($Release.Url)"
-        Write-Host "ZIP 保存先: $zipPath （更新後も保持します）"
+        Write-Host "ZIP 保存先: $zipPath （現世代 ZIP を保持し、旧世代 ZIP は更新完了後に削除します）"
         Save-UrlToFile -Url $Release.Url -DestinationPath $partialPath -Activity "VSCode $($Release.Version) をダウンロード中..."
         if ($Release.Sha256 -and (Get-FileHash -LiteralPath $partialPath -Algorithm SHA256).Hash -ine $Release.Sha256) {
             throw 'ダウンロードした ZIP の SHA-256 ハッシュが一致しません。本体は変更していません。'
@@ -184,7 +184,8 @@ function Install-VSCodeFromZip([string]$ZipPath, [string]$ExpectedSha256) {
         return $false
     }
     # Never erase a backup left by an earlier, incomplete rollback.
-    $workDir = Join-Path $data ('tmp\vscode-update\' + [guid]::NewGuid().ToString('N'))
+    $updTmp = (Get-PortableIsolationPaths).UpdateTmpDir
+    $workDir = Join-Path $updTmp ('vscode-update\' + [guid]::NewGuid().ToString('N'))
     $stageDir = Join-Path $workDir 'stage'
     $backupDir = Join-Path $workDir 'backup'
     Write-Host '更新パッケージを展開・検証しています...'
@@ -297,6 +298,11 @@ function Install-VSCodeFromZip([string]$ZipPath, [string]$ExpectedSha256) {
             catch { $rollbackErrors.Add($_.Exception.Message) }
         }
         if ($rollbackErrors.Count -gt 0) {
+            try {
+                [void][IO.Directory]::CreateDirectory($workDir)
+                [IO.File]::WriteAllText((Join-Path $workDir 'rollback-incomplete.marker'), (Get-Date).ToUniversalTime().ToString('o'), (New-Object Text.UTF8Encoding($false)))
+            }
+            catch {}
             throw "更新に失敗し、復元も一部完了していません。VSCode は起動せず、バックアップを保全してください: $backupDir / 更新エラー: $($swapErr.Exception.Message) / 復元エラー: $($rollbackErrors -join ' / ')"
         }
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -307,6 +313,8 @@ function Install-VSCodeFromZip([string]$ZipPath, [string]$ExpectedSha256) {
     }
     try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction Stop }
     catch { Write-Host "[注意] 更新用一時フォルダを削除できませんでした（更新は完了）: $workDir" -ForegroundColor Yellow }
+    [void](Remove-ObsoleteVSCodeZipArchives -KeepZipPath $ZipPath -CurrentVersion $after.Version -CurrentPlatform $after.Platform)
+    [void](Clear-PortableUpdateTmp)
     Write-Host "[完了] VSCode 本体を $($after.Version) へアップデートしました（data・Cline データは保持されています）。" -ForegroundColor Green
     return $true
 }

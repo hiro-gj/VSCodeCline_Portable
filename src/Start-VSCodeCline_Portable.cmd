@@ -135,6 +135,7 @@ $portableScriptFiles = @(
     'Install-PortableEnvironment.ps1'
     'Set-PortableJapanese.ps1'
     'Install-PortableGit.ps1'
+    'Install-PortablePython.ps1'
 )
 
 try {

@@ -502,25 +502,107 @@ try {
     [void](Sync-ClineHistoryTmpCleanup -Silent)
     Assert (-not (Test-Path -LiteralPath $fLegacy)) 'Deleted legacy task ID-matched tmp file must be removed'
 
-    Remove-Item -LiteralPath $s2Dir -Recurse -Force
-    [void](Sync-ClineHistoryTmpCleanup -Silent)
-    Assert (-not (Test-Path -LiteralPath $fB)) 'All history deleted: remaining cline tmp file must be removed'
-    Assert (-not (Test-Path -LiteralPath $fShared)) 'All history deleted: shared cline tmp file must be removed'
-    Assert (Test-Path -LiteralPath $fUpdKeep) 'All history deleted: update tmp file must still be untouched'
+    $npmCacheKeepDir = (Get-PortableIsolationPaths).NpmCacheDir
+    [void][IO.Directory]::CreateDirectory($npmCacheKeepDir)
+    [IO.File]::WriteAllText((Join-Path $npmCacheKeepDir 'keep-cache.idx'), 'cache')
+    $pycacheDir    = Join-Path $data 'tmp\__pycache__'
+    $oldTsDir      = Join-Path $data 'tmp\vscode-typescript-old01'
+    $activeTsDir   = Join-Path $data 'tmp\vscode-typescript-live01'
+    [void][IO.Directory]::CreateDirectory($pycacheDir)
+    [void][IO.Directory]::CreateDirectory($oldTsDir)
+    [void][IO.Directory]::CreateDirectory($activeTsDir)
+    [IO.File]::WriteAllText((Join-Path $pycacheDir 'probe.cpython-315.pyc'), 'pyc')
+    $rootLogFile   = Join-Path $data 'tmp\chrome_installer.log'
+    $rootImgFile   = Join-Path $data 'tmp\temp_image_1760000515000.png'
+    $lockedTmpFile = Join-Path $data 'tmp\dc7386cc-3495-4be5-9ae1-4ec5207a5c66.tmp'
+    [IO.File]::WriteAllText($rootLogFile, 'log')
+    [IO.File]::WriteAllText($rootImgFile, 'img')
+    [IO.File]::WriteAllText($lockedTmpFile, 'locked')
 
-    # (d) OWASP A01: Reparse point (junction) must not traverse into external target
-    $extTargetDir  = Join-Path $sandbox 'external-sensitive-dir'
-    $extTargetFile = Join-Path $extTargetDir 'keep-me.txt'
-    $junctionPath  = Join-Path $data 'tmp\junction-probe'
-    [void][IO.Directory]::CreateDirectory($extTargetDir)
-    [IO.File]::WriteAllText($extTargetFile, 'sensitive')
-    $null = New-Item -ItemType Junction -Path $junctionPath -Target $extTargetDir
-    $jRes = Remove-PortablePathSafely -TargetPath $junctionPath -AllowedBaseDirectory (Join-Path $data 'tmp')
-    Assert $jRes.Deleted 'Junction link itself should be deleted'
-    Assert (-not (Test-Path -LiteralPath $junctionPath)) 'Junction link should no longer exist'
-    Assert (Test-Path -LiteralPath $extTargetFile -PathType Leaf) 'External file behind junction must NEVER be deleted'
+    $codeStartUtc = (Get-Date).ToUniversalTime()
+    [IO.Directory]::SetCreationTimeUtc($oldTsDir, $codeStartUtc.AddMinutes(-30))
+    [IO.Directory]::SetLastWriteTimeUtc($oldTsDir, $codeStartUtc.AddMinutes(-30))
+    [IO.Directory]::SetCreationTimeUtc($activeTsDir, $codeStartUtc.AddSeconds(2))
+    [IO.Directory]::SetLastWriteTimeUtc($activeTsDir, $codeStartUtc.AddSeconds(2))
+
+    $lockStream = [IO.File]::Open($lockedTmpFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $script:PortableRunningCodeStateProvider = {
+        return [pscustomobject]@{ IsRunning = $true; EarliestStartUtc = $codeStartUtc }
+    }
+    try {
+        Assert (Test-IsPortableFileLocked $lockedTmpFile) 'Exclusively opened file must be detected as locked'
+        Remove-Item -LiteralPath $s2Dir -Recurse -Force
+        [void](Sync-ClineHistoryTmpCleanup -Silent)
+        Assert (-not (Test-Path -LiteralPath $fB)) 'All history deleted: remaining cline tmp file must be removed'
+        Assert (-not (Test-Path -LiteralPath $fShared)) 'All history deleted: shared cline tmp file must be removed'
+        Assert (-not (Test-Path -LiteralPath $clineTmp)) 'All history deleted: empty data\tmp\cline folder must be removed'
+        Assert (-not (Test-Path -LiteralPath $pycacheDir)) 'All history deleted: data\tmp\__pycache__ must be removed'
+        Assert (-not (Test-Path -LiteralPath $rootLogFile)) 'All history deleted: data\tmp root log must be removed'
+        Assert (-not (Test-Path -LiteralPath $rootImgFile)) 'All history deleted: data\tmp root temp_image must be removed'
+        Assert (-not (Test-Path -LiteralPath $oldTsDir)) 'All history deleted: stale vscode-typescript-* from older session must be removed'
+        Assert (Test-Path -LiteralPath $activeTsDir -PathType Container) 'Active vscode-typescript-* of running VSCode must be protected'
+        Assert (Test-Path -LiteralPath $lockedTmpFile -PathType Leaf) 'Locked .tmp file must be safely skipped while VSCode is running'
+        Assert (Test-Path -LiteralPath $fUpdKeep -PathType Leaf) 'All history deleted: update tmp file must still be untouched'
+        Assert (Test-Path -LiteralPath (Join-Path $npmCacheKeepDir 'keep-cache.idx') -PathType Leaf) 'All history deleted: data\tmp\npm-cache must be preserved'
+    }
+    finally {
+        $lockStream.Dispose()
+        $script:PortableRunningCodeStateProvider = $null
+    }
+
+    $orphanAfterZero = Join-Path $data 'tmp\cline\orphan-after-zero.log'
+    [void][IO.Directory]::CreateDirectory($clineTmp)
+    [IO.File]::WriteAllText($orphanAfterZero, 'orphan')
+    [void](Sync-ClineHistoryTmpCleanup -Silent -SessionEnding)
+    Assert (-not (Test-Path -LiteralPath $orphanAfterZero)) 'Zero-history resync must purge orphan cline tmp files even when removedEntries is 0'
+    Assert (-not (Test-Path -LiteralPath $activeTsDir)) 'SessionEnding must remove exited session vscode-typescript-* folder'
+    Assert (-not (Test-Path -LiteralPath $lockedTmpFile)) 'SessionEnding must remove unlocked GUID .tmp file'
+
+    # (d) JSON double-escape (\"...\\data\\tmp\\...\") and \n escape termination + polluted index self-healing
+    $sEscDir = Join-Path $cline 'data\sessions\1760002000000_esc1'
+    [void][IO.Directory]::CreateDirectory($sEscDir)
+    $escSubDir  = Join-Path $data 'tmp\new-folder'
+    [void][IO.Directory]::CreateDirectory($escSubDir)
+    [void][IO.Directory]::CreateDirectory($clineTmp)
+    $fDoubleEsc = Join-Path $clineTmp 'large-output-1760002001000-escA1.log'
+    $fNewline   = Join-Path $escSubDir 'test_report.log'
+    [IO.File]::WriteAllText($fDoubleEsc, 'dbl')
+    [IO.File]::WriteAllText($fNewline, 'nl')
+    $escJson = '{"nested":"{\"ref\":\"E:\\\\Portable\\\\VSCode\\\\data\\\\tmp\\\\cline\\\\large-output-1760002001000-escA1.log\"}","msg":"Saved to E:\\Portable\\VSCode\\data\\tmp\\new-folder\\test_report.log\nNext line"}'
+    [IO.File]::WriteAllText((Join-Path $sEscDir '1760002000000_esc1.messages.json'), $escJson)
+    [void](Sync-ClineHistoryTmpCleanup -Silent)
+    $idxLoaded = Read-ClineHistoryTmpIndex -TmpDir (Join-Path $data 'tmp')
+    $recordedRels = @($idxLoaded['sdk:1760002000000_esc1'].tmpRelPaths)
+    Assert ($recordedRels -contains 'cline\large-output-1760002001000-escA1.log') "Double-escaped tmp path had trailing backslash or failed extraction: $($recordedRels -join ', ')"
+    Assert ($recordedRels -contains 'new-folder\test_report.log') "Newline-terminated tmp path with \n/\t folder names failed extraction: $($recordedRels -join ', ')"
+
+    # Simulate legacy polluted tmp-refs-index.json with trailing backslash and verify self-healing on delete
+    $idxPathForHeal = Get-ClineHistoryTmpIndexPath
+    $pollutedRaw = [IO.File]::ReadAllText($idxPathForHeal, [Text.Encoding]::UTF8).Replace('large-output-1760002001000-escA1.log"', 'large-output-1760002001000-escA1.log\\"')
+    [IO.File]::WriteAllText($idxPathForHeal, $pollutedRaw, (New-Object Text.UTF8Encoding($false)))
+    Remove-Item -LiteralPath $sEscDir -Recurse -Force
+    [void](Sync-ClineHistoryTmpCleanup -Silent)
+    Assert (-not (Test-Path -LiteralPath $fDoubleEsc)) 'Self-healed polluted index entry must delete target tmp file'
+    Assert (-not (Test-Path -LiteralPath $fNewline)) 'Newline-terminated referenced tmp file must be deleted on session removal'
+    Assert ($installEnvSource -match 'Clear-PortableUpdateTmp') 'Install-PortableEnvironment must invoke Clear-PortableUpdateTmp on completion'
+
+    # (e) OWASP A01: Reparse point (junction) must not traverse into external target
+    $tmpRootDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($data))
+    $isNtfsVolume = ($tmpRootDrive -match '^[A-Za-z]:\\$') -and ((New-Object IO.DriveInfo($tmpRootDrive)).DriveFormat -ieq 'NTFS')
+    if ($isNtfsVolume) {
+        $extTargetDir  = Join-Path $sandbox 'external-sensitive-dir'
+        $extTargetFile = Join-Path $extTargetDir 'keep-me.txt'
+        $junctionPath  = Join-Path $data 'tmp\junction-probe'
+        [void][IO.Directory]::CreateDirectory($extTargetDir)
+        [IO.File]::WriteAllText($extTargetFile, 'sensitive')
+        $null = New-Item -ItemType Junction -Path $junctionPath -Target $extTargetDir
+        $jRes = Remove-PortablePathSafely -TargetPath $junctionPath -AllowedBaseDirectory (Join-Path $data 'tmp')
+        Assert $jRes.Deleted 'Junction link itself should be deleted'
+        Assert (-not (Test-Path -LiteralPath $junctionPath)) 'Junction link should no longer exist'
+        Assert (Test-Path -LiteralPath $extTargetFile -PathType Leaf) 'External file behind junction must NEVER be deleted'
+    }
     Remove-Item -LiteralPath $updDir -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host '[PASS] Obsolete VSCode ZIP cleanup, data\tmp\update cleanup, rollback protection, Cline history-linked cleanup, and OWASP A01 boundaries'
+    Write-Host '[PASS] Obsolete VSCode ZIP cleanup, data\tmp\update cleanup, rollback protection, Cline history-linked & root data\tmp cleanup, JSON escape handling, and OWASP A01 boundaries'
 
     # 11. Verify Portable Python (Embeddable)
     . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $modulesRoot 'Install-PortablePython.ps1'), [Text.Encoding]::UTF8)))

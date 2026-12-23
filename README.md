@@ -77,7 +77,7 @@ VSCode の配置先は、常に **`src` の隣にある `VSCode` フォルダ**�
       ├─ extensions/                          日本語パック・Cline 等の拡張機能
       ├─ tmp/                                 Cline 一時ログ・Add-Type 一時領域・npm キャッシュ
       │  ├─ cline/                            Cline 稼働・履歴参照用の一時ログ（履歴削除と連動して自動削除）
-      │  └─ update/                           導入・更新専用の一時領域（更新完了時にフォルダごと一括削除）
+      │  └─ update/                           導入・更新専用の一時領域（導入・更新完了時にフォルダごと一括削除）
       ├─ home/                                ポータブル仮想ホーム (USERPROFILE / HOME)
       │  ├─ .cline/                           Cline の設定ルート (CLINE_DIR かつ ~/.cline / 旧 data\cline から自動移行)
       │  │  ├─ rules/
@@ -116,10 +116,10 @@ VSCode の配置先は、常に **`src` の隣にある `VSCode` フォルダ**�
 - **一時ファイル・コマンド履歴**: `TEMP` / `TMP` を `data\tmp` に固定し、PowerShell 履歴やキャッシュも `data\appdata` 内に限定します。
 - **アップデート成果物・一時領域の自動クリーンナップ**:
   - VSCode 本体のアップデート完了時に、`VSCode` 直下に残る旧世代の `VSCode-<platform>-<version>.zip` を自動削除し、現世代の ZIP のみ保持します（別名の任意 ZIP は削除しません）。
-  - アップデートおよび導入処理の一時ファイルは専用フォルダ `data\tmp\update` に集約し、更新完了時にフォルダごと一括削除します（一括更新 `[2]` では全要素完了後に 1 回だけ削除。ロールバック未完了のバックアップがある場合は保護マーカーにより保全）。
+  - アップデートおよび初回・追加導入処理の一時ファイルは専用フォルダ `data\tmp\update` に集約し、導入・更新完了時にフォルダごと一括削除します（一括更新 `[2]` では全要素完了後に 1 回だけ削除。ロールバック未完了のバックアップがある場合は保護マーカーにより保全）。
 - **Cline 履歴削除連動クリーンナップ**:
-  - VSCode 起動中に軽量ウォッチャー（`Watch-ClineHistoryTmp.ps1`）を常駐させ、Cline の履歴（SDK 4.x `sessions\` / Legacy 3.x `tasks\`）が削除されると同時に、該当する `data\tmp` 配下の一時ファイル（参照ファイル・履歴 ID 一致ファイル・稼働時間窓一致ログ）を削除します。全履歴削除時は `data\tmp\cline` 内を一掃します（`data\tmp\update` 配下は対象外、他履歴が参照中のファイルは保持）。
-  - 参照インデックス（`data\home\.cline\compatibility\tmp-refs-index.json`）には履歴 ID・時刻・`data\tmp` 相対パスのみを記録し、会話本文や API キー等の機密情報は保存しません。起動・初期化時にもオフライン補完を実行し、VSCode 終了後にウォッチャーは自動終了します。
+  - VSCode 起動中に軽量ウォッチャー（`Watch-ClineHistoryTmp.ps1`）を常駐させ、Cline の履歴（SDK 4.x `sessions\` / Legacy 3.x `tasks\`）が削除されると同時に、該当する `data\tmp` 配下の一時ファイル（参照ファイル・履歴 ID 一致ファイル・稼働時間窓一致ログおよび一時画像等）を削除します。全履歴削除時（残存履歴 0 件時）は `data\tmp\cline` および `data\tmp` 直下の不要一時ファイルを一掃します（`data\tmp\update`・`data\tmp\npm-cache`・稼働中プロセスがロック中のファイル・他履歴が参照中のファイルは保持）。
+  - 参照インデックス（`data\home\.cline\compatibility\tmp-refs-index.json`）には履歴 ID・時刻・`data\tmp` 相対パスのみを記録し、会話本文や API キー等の機密情報は保存しません。起動・初期化時にもオフライン補完を実行し、VSCode 終了時にはロック解放済みのセッション一時残骸を回収したうえでウォッチャーが自動終了します。
 
 ### 別の場所・PC への移動
 
